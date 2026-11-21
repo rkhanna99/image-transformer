@@ -8,6 +8,7 @@ from typing import Any
 
 
 _RATIO = re.compile(r"^([1-9][0-9]*):([1-9][0-9]*)$")
+_SOURCE_ID = re.compile(r"^[0-9a-f]{32}$")
 
 
 @dataclass
@@ -23,6 +24,8 @@ class MetadataImagePayload:
     themeTone: str = "linen-light"
     showGpsCoordinates: bool = True
     showColorStrip: bool = True
+    sourceId: str | None = None
+    fileIndex: int | None = None
 
     def as_form(self) -> dict[str, Any]:
         return asdict(self)
@@ -38,6 +41,7 @@ class BorderJobPayload:
     borderSize: int = 0
     aspectRatio: str = "Default"
     clientImageIds: list[str] | None = None
+    sourceIds: list[str | None] | None = None
 
 
 def _load_payload_json(raw_payload: str | None) -> dict[str, Any] | None:
@@ -65,6 +69,21 @@ def _client_id(value: Any) -> str | None:
     if result is not None and len(result) > 128:
         raise ValueError("clientImageId must be 128 characters or fewer")
     return result
+
+
+def _source_id(value: Any) -> str | None:
+    result = _optional_text(value, "sourceId")
+    if result is not None and not _SOURCE_ID.fullmatch(result):
+        raise ValueError("sourceId is invalid")
+    return result
+
+
+def _file_index(value: Any) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("fileIndex must be a non-negative whole number")
+    return value
 
 
 def validate_ratio(value: Any, custom_value: Any = None) -> str:
@@ -138,6 +157,8 @@ def _metadata_image(data: Any, *, legacy: bool = False) -> MetadataImagePayload:
         themeTone=_choice(data.get("themeTone", "linen-light"), "themeTone", ("linen-light", "slate-dark")),
         showGpsCoordinates=_visibility(data.get("showGpsCoordinates", True), "showGpsCoordinates", legacy),
         showColorStrip=_visibility(data.get("showColorStrip", True), "showColorStrip", legacy),
+        sourceId=_source_id(data.get("sourceId")),
+        fileIndex=_file_index(data.get("fileIndex")),
     )
     _validate_coordinates(payload.latitude, payload.longitude)
     if not payload.latitude and not payload.address:
@@ -151,7 +172,10 @@ def _metadata_image(data: Any, *, legacy: bool = False) -> MetadataImagePayload:
 def parse_single_metadata_payload(form) -> MetadataImagePayload:
     payload = _load_payload_json(form.get("payload"))
     if payload is not None:
-        return _metadata_image(payload)
+        result = _metadata_image(payload)
+        if result.fileIndex is not None:
+            raise ValueError("fileIndex is only valid in a batch request")
+        return result
     return _metadata_image({
         "address": form.get("address"),
         "latitude": form.get("latitude"),
@@ -183,8 +207,23 @@ def parse_batch_metadata_payload(form, image_count: int) -> MetadataBatchPayload
             }, legacy=True)
             for index in range(image_count)
         ])
-    if len(result.images) != image_count:
-        raise ValueError("Payload image count must match uploaded image count")
+    if payload is None:
+        for index, image in enumerate(result.images):
+            image.fileIndex = index
+    else:
+        staged_count = sum(image.sourceId is not None for image in result.images)
+        if len(result.images) != staged_count + image_count:
+            raise ValueError("Payload image count must match uploaded files and staged sources")
+        for index, image in enumerate(result.images):
+            if image.sourceId and image.fileIndex is not None:
+                raise ValueError("A metadata image must use either sourceId or fileIndex")
+            if not image.sourceId and image.fileIndex is None and len(result.images) == image_count:
+                image.fileIndex = index
+            if not image.sourceId and image.fileIndex is None:
+                raise ValueError("Each metadata image needs a sourceId or fileIndex")
+    file_indices = [image.fileIndex for image in result.images if image.fileIndex is not None]
+    if len(file_indices) != len(set(file_indices)) or set(file_indices) != set(range(image_count)):
+        raise ValueError("fileIndex values must match the uploaded files exactly")
     client_ids = [image.clientImageId for image in result.images if image.clientImageId is not None]
     if len(client_ids) != len(set(client_ids)):
         raise ValueError("clientImageId values must be unique within a batch")
@@ -217,7 +256,28 @@ def parse_border_payload(form, image_count: int | None = None) -> BorderJobPaylo
             raise ValueError("clientImageIds must be a list of non-empty IDs")
         if len(raw_ids) != len(set(raw_ids)):
             raise ValueError("clientImageIds values must be unique within a batch")
-        if image_count is not None and len(raw_ids) != image_count:
-            raise ValueError("clientImageIds count must match uploaded image count")
         ids = raw_ids
-    return BorderJobPayload(borderSize=parsed_size, aspectRatio=ratio, clientImageIds=ids)
+    raw_sources = payload.get("sourceIds")
+    source_ids = None
+    if raw_sources is not None:
+        if not isinstance(raw_sources, list):
+            raise ValueError("sourceIds must be an ordered list")
+        source_ids = []
+        for value in raw_sources:
+            if value is not None and (not isinstance(value, str) or not _SOURCE_ID.fullmatch(value)):
+                raise ValueError("sourceIds values must be valid preview source IDs or null")
+            source_ids.append(value)
+        if not source_ids:
+            raise ValueError("At least one image is required")
+        if ids is not None and len(ids) != len(source_ids):
+            raise ValueError("clientImageIds count must match sourceIds count")
+        if image_count is not None and sum(value is None for value in source_ids) != image_count:
+            raise ValueError("Uploaded file count must match null sourceIds entries")
+    elif image_count is not None and ids is not None and len(ids) != image_count:
+        raise ValueError("clientImageIds count must match uploaded image count")
+    return BorderJobPayload(
+        borderSize=parsed_size,
+        aspectRatio=ratio,
+        clientImageIds=ids,
+        sourceIds=source_ids,
+    )

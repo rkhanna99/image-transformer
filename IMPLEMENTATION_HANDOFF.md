@@ -1,23 +1,25 @@
 # Frontend integration handoff
 
-This repository now serves the Figma redesign as a React SPA and retains Flask as the processing authority. The frontend source is in `frontend/`; Flask APIs and existing output builders remain the source of truth for image composition, palettes, QR colors, status, and downloads. Use this note when reviewing follow-up work or splitting future implementation tasks.
+This repository serves the redesign as a React SPA and retains Flask as the processing authority. The frontend source is in `frontend/`; Flask renderers remain the source of truth for Metadata, Palette, QR, status, and downloads. Border preview geometry is calculated locally in the browser and uses the same rounding and padding rules as Python export. Use this note when reviewing follow-up work or splitting future implementation tasks.
 
 ## Runtime layout and navigation
 
 - `frontend/src/App.tsx` owns route selection, uploaded-source state, per-tool settings, result correlation, and the main workspace composition.
 - `frontend/src/lib/toolkitApi.ts` is the typed HTTP boundary. It creates multipart forms but never sets `Content-Type`; the browser must add the multipart boundary.
-- `frontend/src/types/toolkit.ts` defines source, metadata, job, palette, and QR response structures. The uploaded `File` stays in browser state and is submitted unchanged.
+- `frontend/src/types/toolkit.ts` defines source, metadata, preview, job, palette, and QR response structures. The original `File` stays in browser state; selected Metadata/Palette sources and selected QR references are copied to temporary server storage only when needed for a preview.
 - `frontend/src/components/ToolControls.tsx` contains shared generation and aspect-ratio controls.
-- `frontend/src/components/ThreeToolInspector.tsx` only displays a returned raster in the retained print view. The Three.js canvas is a texture bridge; it does not generate the downloaded file.
+- `frontend/src/components/ThreeToolInspector.tsx` only displays a returned raster in the retained print view. The Three.js canvas is a texture bridge; it does not generate the downloaded file. Both Three.js views are lazy imports, so direct tool routes do not download the 3D library unless the home hero or print view is opened.
 - Flask serves the production shell for `/`, `/metadata`, `/border`, `/palette`, `/qr-code`, and `/results/<job_id>`. Unknown paths are not rewritten to the SPA. If `static/ui/index.html` is absent, known shell paths return 503.
 - Vite uses `/` as its development base, `/static/ui/` as its production base, writes to `static/ui/`, listens on port 5173, and proxies API, processing, static-upload, and download paths to `TOOLKIT_BACKEND_URL` (default `http://127.0.0.1:5000`). Use port 55000 for the current development Compose backend.
 - Development Compose sets `TOOLKIT_RELOAD=1` to restart the serving Python process when imported source files change, while `DEV=0` avoids injecting browser scripts. The Werkzeug reloader parent skips interrupted-job recovery; its serving child performs recovery normally. The flag defaults off and has no effect on production WSGI startup. Without it, restart Flask after backend edits even when the React controls have hot-reloaded.
 
 ## Source and generated state
 
-A workspace source is `{ id, file, previewUrl, name, fileSizeBytes, width, height, metadataDraft }`. IDs are generated per browser upload; filenames are display labels only and must never be used to associate a response with an upload. Dimensions come from real browser decoding and remain null when decoding fails. Failed previews show a placeholder while preserving the original file for backend submission.
+A workspace source is `{ id, file, previewUrl, name, fileSizeBytes, width, height, previewSourceId?, metadataDraft }`. The browser `id` correlates generated outputs; the temporary server `previewSourceId` is a separate opaque storage handle. Filenames are display labels only and must never associate a response with an upload. Dimensions come from real browser decoding and remain null when decoding fails. A failed server preview keeps the original file and editable draft available for Generate.
 
-The single ingestion function serves file-picker uploads, paste, and drag/drop. It creates one object URL per source. Removing a source revokes that URL and removes associated artifacts; unmount revokes remaining URLs. The workspace begins empty and can remain empty after removals. No example photographs, metadata, dimensions, camera fields, synthetic locations, or local fallback compositions are used as source data.
+The single ingestion function serves file-picker uploads, paste, and drag/drop. It creates one object URL per source. Removing a source revokes that URL, releases its temporary server source after active requests finish, and removes associated artifacts; unmount revokes remaining object URLs. Temporary server sources are session-scoped and idle-expire after 30 minutes by default. The workspace begins empty and can remain empty after removals. No example photographs, metadata, dimensions, camera fields, synthetic locations, or local fallback compositions are used as source data.
+
+Live requests are serialized by one active-preview gate across Metadata, Palette, and QR. Each tool retains only its latest pending draft. Metadata keeps the last successful same-source render while updating. Metadata and Palette share cached EXIF/sample/palette analysis by temporary source ID; hiding the Metadata strip skips palette extraction. Palette's swatch response is the same cached fit used by the PNG writer. Border dragging changes browser geometry without a request. A QR Generate action promotes the matching encoded result bytes instead of encoding again. Expired staged IDs are re-registered once; Generate uses the original multipart file when staging cannot be used.
 
 Generated output records are separate from source records and indexed by tool and source ID. Metadata and border requests capture settings at submission time. Their result fingerprints decide whether a retained preview is current; editing settings leaves the previous output visible but disables downloads until the current settings have been generated. A finished batch is associated by each output's `client_image_id`. Removing an image during a job prevents that image from being restored when the response arrives. Metadata settings are per image; border settings are shared by the submitted border job.
 
@@ -27,13 +29,38 @@ Uploading, editing fields, selecting another image, switching tools, and changin
 
 All file operations use `FormData` and preserve the original file bytes. JSON settings are encoded in a `payload` part.
 
+### Temporary sources and live previews
+
+`POST /api/preview-sources` accepts one `image` multipart part and returns a source handle plus dimensions, size, digest, format, expiry, and a bounded display URL:
+
+```json
+{
+  "source_id": "temporary-server-id",
+  "original_filename": "photo.jpg",
+  "byte_size": 123456,
+  "sha256": "...",
+  "width": 4000,
+  "height": 3000,
+  "format": "JPEG",
+  "expires_at": "...",
+  "display_url": "/api/preview-sources/temporary-server-id/display"
+}
+```
+
+The route binds IDs to a signed Flask session. Defaults are 100 MB per source, 100 megapixels, 20 live sources, 1 GB total storage, and 30 minutes of idle expiry. Active leases protect reads from removal or expiry. The display endpoint returns an oriented PNG with a 1200-pixel maximum edge. `DELETE /api/preview-sources/<source_id>` releases a source when no in-flight request is using it. Limits and storage location are configurable with the `TOOLKIT_PREVIEW_*` environment variables.
+
+`POST /api/previews/metadata` accepts JSON `{ "source_id": "...", "revision": 1, "settings": { ... } }` and returns a `private, no-store` JPEG bounded to 1200 pixels. It uses the regular metadata renderers and cached source analysis but creates no job. `POST /api/previews/palette` accepts `{ "source_id": "...", "count": 7 }` and returns `{ "source_id", "count", "palette": [{ "hex", "frequency" }] }`; it creates no job and shares its exact fit with Palette export.
+
+These IDs are not output correlation IDs. Metadata outputs still use `clientImageId`/`client_image_id`; `sourceId` only chooses which staged original to process. The job route copies staged bytes to job-owned storage before it queues work, so a job continues if its temporary source is released afterward.
+
 ### Metadata, one source
 
-`POST /process-image` includes `image: File` and:
+`POST /process-image` includes either `image: File` or a staged `sourceId` in the payload. It does not accept `fileIndex` (that field is batch-only). A staged request looks like:
 
 ```json
 {
   "clientImageId": "opaque-client-id",
+  "sourceId": "temporary-server-id",
   "address": "Zermatt, Switzerland",
   "latitude": null,
   "longitude": null,
@@ -57,7 +84,7 @@ No metadata style crops or resizes the source photo. With `Default`, Card/Film k
 
 ### Metadata batch
 
-`POST /process-images` includes repeated `images: File` parts and `payload: { images: [...] }`. File order must exactly match metadata-entry order. Every entry has a unique `clientImageId` in the current UI. Settings remain independent per image.
+`POST /process-images` includes repeated `images: File` parts and `payload: { images: [...] }`. Each ordered entry chooses one original using `sourceId` or a `fileIndex` into the multipart files; each uploaded file index must be referenced exactly once. This supports mixed staged and fresh items. Every entry has a unique `clientImageId` in the current UI. Settings remain independent per image. Legacy multipart callers that send all images continue to work.
 
 ### White border
 
@@ -75,7 +102,7 @@ Border sizes are whole numbers from 0 through 50. A named or custom ratio is sen
 
 ### Palette
 
-`POST /api/palette` is synchronous and includes `image: File`, `num_colors` from 1 to 32, and optional `clientImageId`. It returns a completed serialized job and authoritative swatches:
+`POST /api/palette` is synchronous and accepts either `image: File` or `source_id`, `num_colors` from 1 to 32, and optional `clientImageId`. It returns a completed serialized job and authoritative swatches:
 
 ```json
 {"palette":[{"hex":"#AABBCC","frequency":0.42}]}
@@ -85,7 +112,7 @@ Frequency is a fraction of sampled visible pixels. Displayed percentages multipl
 
 ### QR
 
-`POST /api/qr-code` remains synchronous. It returns `image_data_url`, `mime_type`, `filename`, dimensions, selected `foreground`/`background`, reference `palette`, `color_source`, `notice`, `contrast_ratio`, `warning`, and transparency state. The browser previews and downloads that returned asset directly. The initial request omits manual colors so the backend applies its 7:1 automatic contrast rule. Reference images are optional, limited to 10 MB and 25 megapixels. Applying edited colors submits both explicit colors without re-uploading the reference. Changing URL, reference, format, or transparency marks the prior result stale. JPEG clears transparency; transparent export requires PNG.
+`POST /api/qr-code` remains synchronous and accepts either `reference_image: File` or `reference_source_id`. It returns `image_data_url`, `mime_type`, `filename`, dimensions, selected `foreground`/`background`, reference `palette`, `color_source`, `notice`, `contrast_ratio`, `warning`, and transparency state. The browser previews and downloads that returned asset directly. The initial request omits manual colors so the backend applies its 7:1 automatic contrast rule. Reference images are optional, limited to 10 MB and 25 megapixels. Applying edited colors submits both explicit colors without re-uploading the reference. Changing URL, reference, format, or transparency marks the prior result stale. JPEG clears transparency; transparent export requires PNG.
 
 ## Job response and saved results
 
@@ -97,6 +124,8 @@ Metadata outputs additionally persist `metadata_options` with the four normalize
 
 `/results/<job_id>` fetches directly from `/api/jobs/<job_id>`, polls unfinished jobs, and works after refresh without restoring upload drafts or original comparison. It shows missing/failed status, navigates outputs, supports individual and ZIP downloads, and can show the retained 3D print view of a returned output.
 
+The development server and Gunicorn master remove generated job directories on normal shutdown. Once a completed job's files have been removed, the status, individual download, and ZIP endpoints return HTTP 410. The saved-result page displays the server's explanation. Job metadata records live separately under `TOOLKIT_JOB_STORE`.
+
 The job store writes through a lock-protected atomic replacement and guards the queued-to-running transition so a polling refresh cannot overwrite a terminal state. Failures expose readable messages while full tracebacks stay in logs. Upload paths use unique per-job names even when original filenames collide; original filenames remain display metadata.
 
 ## Processing safeguards and deployment
@@ -105,12 +134,14 @@ Request parsers reject malformed JSON roots, null batch entries, count mismatche
 
 The production image is multi-stage: Node 22 builds the React bundle; the Python runtime contains no Node and runs Gunicorn with one worker and four threads. One worker and one app replica are required because the current queue is in-process and startup recovery marks unfinished jobs interrupted. Production Compose mounts job records and uploads as separate named volumes so these mounts do not hide `static/ui`. Its health check uses Python's standard-library HTTP client. Development Compose serves Flask on host port 55000; Vite runs separately on the host.
 
+The local live-preview verification and reproducible performance commands are in [LIVE_PREVIEW_BASELINE.md](LIVE_PREVIEW_BASELINE.md). The final 2026-11-20 run passed all 87 Python tests, frontend type checking and production build, and the full browser harness. Browser timings were: Border drag 16.8 ms p95, Metadata title typing-to-paint 221.5 ms, Palette 32-color cold preview 994.3 ms and warm seven-color revisit p95 34.2 ms, and QR typing-to-paint 241.5 ms. Three exports of the 39.76 MP synthetic JPEG completed in a median 1635.9 ms without preview churn and 1673.5 ms with ten overlapping previews; the sample's peak RSS was 1.14 GB. A controlled test expired and deleted preview storage during a paused export; the job-owned output still completed and downloaded. A subsequent run against the user-started Docker service at port 55000 confirmed preview/export/download and cleanup. The active development container and production Compose have no CPU or memory limits; sparse Docker stats sampled 1.568 GiB idle-of-test and 1.891 GiB during preview churn, without establishing a true peak or safe deployment budget. Select limits for the actual deployment target before rollout. The T0 benchmark also passed on an existing 39.82 MP Fujifilm X-T50 upload. The Card preview took 612 ms and the export completed in 1.88 s after admission.
+
 ## Focused checks
 
-Run the Python regression suite after installing requirements. The API tests create temporary job and upload roots before Flask import, so startup recovery cannot inspect the repository job store:
+Run the Python regression suite after installing requirements. The API tests create temporary job, upload, and preview-source roots before Flask import, so startup recovery cannot inspect the repository job store:
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The API test modules set `TOOLKIT_JOB_STORE` and `TOOLKIT_UPLOAD_ROOT` to temporary directories before importing the app. The browser harness does the same when it starts Flask itself; set `TOOLKIT_BASE_URL` only when pointing it at a disposable server. It covers the empty workspace, dark mode, QR exports, per-image metadata styles and appearance, reset defaults, pending-job snapshots, mixed-style batches, stale downloads, saved/historical results, and narrow viewports. Set `PYTHON` to the intended interpreter and optionally `TOOLKIT_SCREENSHOT_PATH` to save a metadata workspace screenshot. Importing `app` still runs restart recovery for its configured store, so checks against an existing service must always use disposable job and upload directories.
+The API test modules set `TOOLKIT_JOB_STORE`, `TOOLKIT_UPLOAD_ROOT`, and `TOOLKIT_PREVIEW_ROOT` to temporary directories before importing the app. The browser harness does the same when it starts Flask itself; set `TOOLKIT_BASE_URL` only when pointing it at a disposable server. It covers the empty workspace, dark mode, QR exports, per-image metadata styles and appearance, source expiry/re-registration, one-active-preview scheduling across tools, pending-job snapshots, mixed-style batches, local Border geometry, Palette preview/PNG reuse, stale downloads, saved/historical results, and narrow viewports. Set `PYTHON` to the intended interpreter and optionally `TOOLKIT_SCREENSHOT_PATH` to save a workspace screenshot. Importing `app` still runs restart recovery for its configured store, so checks against an existing service must always use disposable job, upload, and preview directories.

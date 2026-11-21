@@ -89,6 +89,7 @@ build/
 # =========================
 *.bak
 *.tmp
+data/jobs
 
 # Built UI and frontend dependencies
 /static/ui/

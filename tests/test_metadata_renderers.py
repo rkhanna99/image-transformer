@@ -3,15 +3,15 @@ import contextlib
 import io
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import patch
+from pathlib import Path
 
-from PIL import Image, ImageChops, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 from Pylette import Color, Palette
 
 from processing_scripts import image_transformer
 from processing_scripts.helpers import (
-    generate_metadata_image, get_palette_dimensions, get_proportions,
+    adjust_line_font, generate_metadata_image, get_palette_dimensions, get_proportions,
     local_display, setup_print_padding, to_dms,
 )
 from processing_scripts.metadata_renderers import (
@@ -44,6 +44,40 @@ def patterned_photo(size):
 
 
 class MetadataRendererTests(unittest.TestCase):
+    def test_original_preview_scales_legacy_minimum_font_to_source_width(self):
+        photo = Image.new("RGB", (1200, 800), "#557799")
+        with patch("processing_scripts.metadata_renderers.generate_metadata_image", wraps=generate_metadata_image) as renderer:
+            image_transformer.process_prepared_image(
+                photo,
+                {},
+                None,
+                photo_title="Canyon " * 35,
+                render_options=MetadataRenderOptions(style="original"),
+                max_preview_dimension=1200,
+                original_photo_width=7728,
+            )
+        self.assertLess(renderer.call_args.kwargs["min_font_size"], 10)
+
+    def test_original_long_preview_title_fits_beside_exposure_at_display_scale(self):
+        title = "Bryce Canyon overlook " * 12
+        right_text = "f/8.0   1/320s   ISO 160"
+        font_path = str(Path(__file__).resolve().parents[1] / "fonts" / "timesbd.ttf")
+        font_size, _ = adjust_line_font(
+            title,
+            right_text,
+            font_path,
+            initial_font_size=21,
+            image_width=1200,
+            min_font_size=2,
+        )
+        font = ImageFont.truetype(font_path, font_size)
+        draw = ImageDraw.Draw(Image.new("RGB", (1200, 1)))
+        left_end = draw.textbbox((0, 0), title, font=font)[2]
+        right_start = 1200 - draw.textbbox((0, 0), right_text, font=font)[2]
+
+        self.assertGreaterEqual(font_size, 2)
+        self.assertLessEqual(left_end + 10, right_start)
+
     def setUp(self):
         self.quiet = contextlib.redirect_stdout(io.StringIO())
         self.quiet.__enter__()

@@ -1,0 +1,2 @@
+# Optional test tooling for decoding the final QR artifact in end-to-end checks.
+opencv-python-headless>=4.11,<4.12

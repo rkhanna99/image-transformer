@@ -108,7 +108,31 @@ export interface WorkspaceImage {
   fileSizeBytes: number;
   width: number | null;
   height: number | null;
+  previewSourceId?: string;
   metadataDraft: MetadataDraft;
+}
+
+export interface PreviewSourceResponse {
+  source_id: string;
+  original_filename: string;
+  byte_size: number;
+  sha256: string;
+  width: number;
+  height: number;
+  format: string;
+  expires_at: string;
+  display_url: string;
+}
+
+export interface ResolvedLocation {
+  latitude: number;
+  longitude: number;
+}
+
+export interface PalettePreviewResponse {
+  source_id: string;
+  count: number;
+  palette: PaletteSwatch[];
 }
 
 export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
@@ -119,6 +143,7 @@ export interface JobOutput {
   preview_filename: string;
   client_image_id?: string;
   metadata_options?: MetadataRenderOptions;
+  photo_title?: string;
 }
 
 export interface PaletteSwatch {
@@ -166,6 +191,10 @@ export interface MetadataSubmission extends MetadataDraft {
   clientImageId: string;
   aspectRatio: string;
   customAspectRatio: string | null;
+  /** Reuse a private preview upload as the full-resolution job input. */
+  sourceId?: string;
+  /** Position in the multipart upload list when this image is not staged. */
+  fileIndex?: number;
 }
 
 export interface MetadataBatchSubmission {
@@ -174,6 +203,8 @@ export interface MetadataBatchSubmission {
 
 export interface BorderSubmission {
   clientImageIds: string[];
+  /** Source ID for staged originals, null for the corresponding multipart file. */
+  sourceIds?: (string | null)[];
   borderSize: number;
   /** The API expects an actual ratio string, including custom ratios. */
   aspectRatio: string;

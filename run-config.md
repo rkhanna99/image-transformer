@@ -33,7 +33,7 @@ Run production independently from the development Compose file:
 docker compose -f docker-compose.prod.yml up --build -d
 ```
 
-The production Compose service persists `/app/data/jobs` and `/app/static/uploads` in separate named volumes. This leaves the compiled bundle in `/app/static/ui` visible. Check health with `docker compose -f docker-compose.prod.yml ps` and logs with `docker compose -f docker-compose.prod.yml logs -f`.
+Production Compose mounts separate volumes at `/app/data/jobs` and `/app/static/uploads`. Gunicorn loads `gunicorn.conf.py` and clears generated job directories when the master exits. JSON job records persist. Download artifacts before stopping the service. Check health with `docker compose -f docker-compose.prod.yml ps` and logs with `docker compose -f docker-compose.prod.yml logs -f`.
 
 For isolated development and tests, set `TOOLKIT_JOB_STORE` and `TOOLKIT_UPLOAD_ROOT` to separate writable directories. The defaults are `data/jobs` and `static/uploads/jobs` under the project root. The Flask test modules use temporary directories for both paths before importing the app.
 

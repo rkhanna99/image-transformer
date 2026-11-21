@@ -4,6 +4,14 @@ import numpy as np
 from PIL import ImageOps
 from Pylette import Color, Palette
 from sklearn.cluster import KMeans
+from threadpoolctl import threadpool_limits
+
+
+# sklearn and NumPy otherwise inherit the host's OpenMP/BLAS defaults, which
+# can oversubscribe the preview worker (for example, 14 threads on a 4-core
+# allocation). Keep this module's deterministic fits within the app's four
+# numerical worker threads.
+_NUMERIC_THREAD_LIMITER = threadpool_limits(limits=4)
 
 
 def extract_dominant_palette(image, num_colors=7):

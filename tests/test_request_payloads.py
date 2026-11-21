@@ -5,6 +5,28 @@ from services.request_payloads import parse_batch_metadata_payload, parse_border
 
 
 class RequestPayloadTests(unittest.TestCase):
+    def test_border_payload_supports_mixed_staged_and_uploaded_sources(self):
+        entries = [
+            "a" * 32,
+            None,
+            "b" * 32,
+        ]
+        payload = {
+            "clientImageIds": ["photo-a", "photo-b", "photo-c"],
+            "sourceIds": entries,
+            "borderSize": 12,
+            "aspectRatio": "4:5",
+        }
+        parsed = parse_border_payload({"payload": json.dumps(payload)}, image_count=1)
+        self.assertEqual(parsed.clientImageIds, ["photo-a", "photo-b", "photo-c"])
+        self.assertEqual(parsed.sourceIds, entries)
+        self.assertEqual((parsed.borderSize, parsed.aspectRatio), (12, "4:5"))
+
+        with self.assertRaisesRegex(ValueError, "Uploaded file count"):
+            parse_border_payload({"payload": json.dumps(payload)}, image_count=2)
+        with self.assertRaisesRegex(ValueError, "sourceIds"):
+            parse_border_payload({"payload": json.dumps({**payload, "sourceIds": ["invalid"]})}, image_count=0)
+
     def test_metadata_design_defaults_and_explicit_false_in_json_and_legacy_forms(self):
         for form in ({"address": "A"}, {"payload": '{"address":"A"}'}):
             parsed = parse_single_metadata_payload(form)
@@ -63,6 +85,30 @@ class RequestPayloadTests(unittest.TestCase):
             parse_batch_metadata_payload(form, 2)
         with self.assertRaisesRegex(ValueError, "count"):
             parse_batch_metadata_payload({"payload": '{"images":[{"address":"A"}]}'}, 2)
+
+    def test_metadata_batches_map_staged_sources_and_uploaded_files(self):
+        staged_id = "a" * 32
+        payload = {
+            "images": [
+                {"address": "Staged", "sourceId": staged_id, "clientImageId": "staged"},
+                {"address": "Upload", "fileIndex": 0, "clientImageId": "upload"},
+            ]
+        }
+        parsed = parse_batch_metadata_payload({"payload": json.dumps(payload)}, 1)
+        self.assertEqual([(image.sourceId, image.fileIndex) for image in parsed.images], [(staged_id, None), (None, 0)])
+
+        all_staged = parse_batch_metadata_payload(
+            {"payload": json.dumps({"images": [{"address": "A", "sourceId": staged_id}]})}, 0
+        )
+        self.assertEqual(all_staged.images[0].sourceId, staged_id)
+
+        for images in (
+            [{"address": "A", "sourceId": staged_id, "fileIndex": 0}],
+            [{"address": "A", "sourceId": "bad id"}],
+            [{"address": "A", "fileIndex": 1}],
+        ):
+            with self.subTest(images=images), self.assertRaises(ValueError):
+                parse_batch_metadata_payload({"payload": json.dumps({"images": images})}, 1)
 
     def test_border_values_and_correlation_are_validated(self):
         with self.assertRaisesRegex(ValueError, "whole number"):

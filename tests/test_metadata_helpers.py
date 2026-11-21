@@ -3,12 +3,48 @@ import unittest
 from pathlib import Path
 
 import piexif
-from PIL import Image
+from PIL import Image, ImageChops
 
-from processing_scripts.helpers import adjust_line_font, generate_metadata_image, get_image_metadata
+from processing_scripts.helpers import adjust_line_font, create_simple_border, generate_metadata_image, get_image_metadata
 
 
 class TestMetadataHelpers(unittest.TestCase):
+    def test_border_padding_geometry_matches_reference_rounding(self):
+        source = Image.new("RGB", (16, 12), "#667788")
+        source.putpixel((0, 0), (255, 0, 0))
+        cases = [
+            ((4, 3), 50, (24, 18), (4, 3)),
+            ((4, 5), 50, (22, 28), (3, 8)),
+            ((1, 1), 50, (22, 22), (3, 5)),
+            ((2, 3), 25, (18, 27), (1, 7)),
+        ]
+        for ratio, border, expected_size, expected_offset in cases:
+            with self.subTest(ratio=ratio, border=border):
+                result = create_simple_border(source, ratio, border)
+                self.assertEqual(result.size, expected_size)
+                self.assertEqual(result.getpixel(expected_offset), (255, 0, 0))
+                self.assertEqual(result.getpixel((0, 0)), (255, 255, 255))
+                self.assertEqual(ImageChops.difference(result, Image.new("RGB", result.size, "white")).getbbox(),
+                                 (*expected_offset, expected_offset[0] + source.width, expected_offset[1] + source.height))
+
+    def test_border_padding_geometry_matches_odd_dimensions(self):
+        source = Image.new("RGB", (17, 13), "#667788")
+        source.putpixel((0, 0), (255, 0, 0))
+        cases = [
+            ((17, 13), 50, (25, 19), (4, 3)),
+            ((4, 5), 50, (23, 29), (3, 8)),
+            ((1, 1), 50, (23, 23), (3, 5)),
+            ((2, 3), 25, (19, 28), (1, 7)),
+        ]
+        for ratio, border, expected_size, expected_offset in cases:
+            with self.subTest(ratio=ratio, border=border):
+                result = create_simple_border(source, ratio, border)
+                self.assertEqual(result.size, expected_size)
+                self.assertEqual(result.getpixel(expected_offset), (255, 0, 0))
+                self.assertEqual(result.getpixel((0, 0)), (255, 255, 255))
+                self.assertEqual(ImageChops.difference(result, Image.new("RGB", result.size, "white")).getbbox(),
+                                 (*expected_offset, expected_offset[0] + source.width, expected_offset[1] + source.height))
+
     def test_reads_nested_camera_capture_exif(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "camera.jpg"

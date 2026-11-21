@@ -88,6 +88,8 @@ def process_metadata_images(job_id: str, upload_folder: str, items: list[dict[st
             original_filename=item["original_filename"],
             form=item["form"],
             upload_folder=upload_folder,
+            prepared_metadata=item.get("prepared_metadata"),
+            prepared_palette=item.get("prepared_palette"),
         )
         preview_filename = f"preview_{os.path.splitext(os.path.basename(processed_path))[0]}.jpg"
         preview_path = os.path.join(upload_folder, preview_filename)
@@ -101,6 +103,7 @@ def process_metadata_images(job_id: str, upload_folder: str, items: list[dict[st
                 "preview_path": preview_path,
                 "client_image_id": item.get("client_image_id"),
                 "metadata_options": MetadataRenderOptions.from_mapping(item["form"]).as_payload(),
+                "photo_title": item["form"].get("photoName", ""),
             }
         )
 
@@ -148,6 +151,10 @@ class JobStore:
         if not path.exists():
             return None
         return json.loads(path.read_text(encoding="utf-8"))
+
+    def delete_job(self, job_id: str) -> None:
+        with self._lock:
+            self.job_path(job_id).unlink(missing_ok=True)
 
     def update_job(self, job_id: str, _expected_statuses: set[str] | None = None, **changes: Any) -> dict[str, Any] | None:
         with self._lock:

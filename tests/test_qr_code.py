@@ -13,9 +13,10 @@ from PIL import Image
 _test_storage = TemporaryDirectory(prefix="image-toolkit-qr-tests-")
 os.environ["TOOLKIT_JOB_STORE"] = os.path.join(_test_storage.name, "jobs")
 os.environ["TOOLKIT_UPLOAD_ROOT"] = os.path.join(_test_storage.name, "uploads", "jobs")
+os.environ["TOOLKIT_PREVIEW_ROOT"] = os.path.join(_test_storage.name, "preview-sources")
 
 from app import app
-from services.qr_code_service import MAX_REFERENCE_BYTES
+from services.qr_code_service import MAX_REFERENCE_BYTES, MAX_REFERENCE_PIXELS
 
 try:
     import cv2
@@ -174,6 +175,46 @@ class TestQrCode(unittest.TestCase):
         })
         self.assertEqual(response.status_code, 400)
         self.assertIn('10 MB', response.get_json()['error'])
+
+    def test_reference_image_pixel_limit_is_enforced_before_palette_extraction(self):
+        width, height = 5001, 5000
+        self.assertGreater(width * height, MAX_REFERENCE_PIXELS)
+        image = Image.new('RGB', (width, height), (24, 48, 72))
+        upload = BytesIO()
+        image.save(upload, format='JPEG', quality=40)
+        image.close()
+        self.assertLess(len(upload.getvalue()), MAX_REFERENCE_BYTES)
+        upload.seek(0)
+
+        with patch('services.qr_code_service.extract_dominant_palette') as extractor:
+            response = self.post_qr({
+                'url': 'https://example.com/oversized-reference',
+                'reference_image': (upload, 'over-25mp.jpg'),
+            })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('25 megapixels', response.get_json()['error'])
+        extractor.assert_not_called()
+
+    def test_reference_image_pixel_limit_is_enforced_before_palette_extraction(self):
+        width, height = 5001, 5000
+        self.assertGreater(width * height, MAX_REFERENCE_PIXELS)
+        image = Image.new('RGB', (width, height), (24, 48, 72))
+        upload = BytesIO()
+        image.save(upload, format='JPEG', quality=40)
+        image.close()
+        self.assertLess(len(upload.getvalue()), MAX_REFERENCE_BYTES)
+        upload.seek(0)
+
+        with patch('services.qr_code_service.extract_dominant_palette') as extractor:
+            response = self.post_qr({
+                'url': 'https://example.com/oversized-reference',
+                'reference_image': (upload, 'over-25mp.jpg'),
+            })
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('25 megapixels', response.get_json()['error'])
+        extractor.assert_not_called()
 
     def test_low_contrast_and_reversed_manual_pairs_are_preserved_with_warnings(self):
         for foreground, background in [('#777777', '#FFFFFF'), ('#FFFFFF', '#000000'), ('#123456', '#123456')]:

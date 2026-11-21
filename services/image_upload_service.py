@@ -1,10 +1,11 @@
 from werkzeug.utils import secure_filename
-from processing_scripts.image_transformer import process_image
+from processing_scripts.image_transformer import process_image, process_prepared_image
 from processing_scripts.metadata_renderers import MetadataRenderOptions
 from processing_scripts.helpers import *
 import os
 import uuid
-from PIL import Image
+from Pylette import extract_colors
+from PIL import Image, ImageOps
 from processing_scripts.color_palette import extract_dominant_palette, palette_color_samples
 
 
@@ -17,6 +18,12 @@ def process_color_palette_result(file, num_colors, upload_folder):
     """Return the saved palette image and colors from the same extraction."""
     with Image.open(file.stream) as image:
         palette = extract_dominant_palette(image, num_colors)
+
+    return save_color_palette_result(palette, upload_folder)
+
+
+def save_color_palette_result(palette, upload_folder):
+    """Save an already extracted palette without fitting the colors again."""
 
     filename = f"palette_{uuid.uuid4().hex}"
     output_path = os.path.join(upload_folder, filename)
@@ -59,7 +66,14 @@ def process_metadata_overlay(file, form, upload_folder):
     return process_metadata_overlay_path(filepath, original_filename, form, upload_folder)
 
 
-def process_metadata_overlay_path(image_path, original_filename, form, upload_folder):
+def process_metadata_overlay_path(
+    image_path,
+    original_filename,
+    form,
+    upload_folder,
+    prepared_metadata=None,
+    prepared_palette=None,
+):
     # Save the uploaded file
     filename = os.path.basename(image_path)
 
@@ -106,17 +120,42 @@ def process_metadata_overlay_path(image_path, original_filename, form, upload_fo
 
     # Now that we have all of the fields in the desired format we can start working on the metadata overlay
     try:
-        processed_image = process_image(
-            image_path,
-            latitude=latitude,
-            longitude=longitude,
-            photo_title=photo_title,
-            print_aspect_ratio=print_aspect_ratio,
-            local_save=False,
-            render_options=MetadataRenderOptions.from_mapping(form),
-            location_label=address,
-            original_filename=original_filename,
-        )
+        render_options = MetadataRenderOptions.from_mapping(form)
+        if prepared_metadata is None:
+            processed_image = process_image(
+                image_path,
+                latitude=latitude,
+                longitude=longitude,
+                photo_title=photo_title,
+                print_aspect_ratio=print_aspect_ratio,
+                local_save=False,
+                render_options=render_options,
+                location_label=address,
+                original_filename=original_filename,
+            )
+        else:
+            with Image.open(image_path) as source:
+                photo = ImageOps.exif_transpose(source)
+                photo.load()
+            metadata = apply_location_to_metadata(prepared_metadata, latitude, longitude)
+            if prepared_palette is None and render_options.show_color_strip:
+                if render_options.style == "original":
+                    prepared_palette = extract_colors(
+                        image=image_path,
+                        palette_size=min(7, photo.width * photo.height),
+                    )
+                else:
+                    prepared_palette = extract_dominant_palette(photo, 6)
+            processed_image = process_prepared_image(
+                photo,
+                metadata,
+                prepared_palette if render_options.show_color_strip else None,
+                photo_title=photo_title,
+                location_label=address,
+                original_filename=original_filename,
+                print_aspect_ratio=print_aspect_ratio,
+                render_options=render_options,
+            )
 
         # Save the processed image to return
         processed_image_filename = f"processed_{filename}"

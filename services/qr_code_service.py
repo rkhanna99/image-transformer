@@ -191,6 +191,8 @@ def _read_reference_palette(reference_image) -> list[tuple[tuple[int, int, int],
     except ValueError as exc:
         if str(exc) == 'The image has no visible pixels.':
             return []
+        if str(exc).startswith('Reference images must contain'):
+            raise
         raise ValueError('Unable to read this image. Please upload a valid, supported image file.') from exc
     except (OSError, UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
         raise ValueError('Unable to read this image. Please upload a valid, supported image file.') from exc
@@ -203,6 +205,7 @@ def generate_qr_code(
     background: str | None = None,
     export_format: str | None = None,
     transparent_background: bool | str | None = False,
+    reference_palette_samples: list[tuple[tuple[int, int, int], float]] | None = None,
 ) -> dict:
     destination_url = validate_destination_url(destination_url)
     foreground = normalize_hex_color(foreground, 'Foreground')
@@ -214,8 +217,13 @@ def generate_qr_code(
     if transparent_background and export_format != 'png':
         raise ValueError('Transparent backgrounds require PNG format.')
 
-    palette_samples = _read_reference_palette(reference_image)
-    selection = choose_qr_colors(palette_samples, foreground, background, bool(reference_image))
+    has_reference = reference_image is not None or reference_palette_samples is not None
+    palette_samples = (
+        reference_palette_samples
+        if reference_palette_samples is not None
+        else _read_reference_palette(reference_image)
+    )
+    selection = choose_qr_colors(palette_samples, foreground, background, has_reference)
     ratio = None if transparent_background else contrast_ratio(selection.foreground, selection.background)
     color_warning = None
     if transparent_background:

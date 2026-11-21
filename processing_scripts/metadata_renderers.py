@@ -66,6 +66,7 @@ class MetadataRenderContext:
     palette: Palette | None = None
     filename_title: str = ""
     ratio_label: str = "DEFAULT"
+    original_photo_width: int | None = None
 
 
 def _number(value, pattern="g"):
@@ -215,6 +216,7 @@ def render_original(context, options):
         metadata, photo.width, photo.height, context.title,
         background=options.background, foreground="#FAFAFA" if options.dark else (0, 0, 0),
         show_gps=options.show_gps,
+        min_font_size=max(1, round(10 * photo.width / (context.original_photo_width or photo.width))),
     )
     palette_image = None
     gap = 0
@@ -338,3 +340,14 @@ def pad_to_ratio(image, ratio, background):
     result = Image.new("RGB", size, background)
     result.paste(image, ((size[0] - image.width) // 2, (size[1] - image.height) // 2))
     return result
+
+
+def ratio_canvas_size(image_size, ratio):
+    """Compute a containing ratio canvas without allocating its pixels."""
+    image_width, image_height = image_size
+    ratio_width, ratio_height = ratio
+    if ratio_width <= 0 or ratio_height <= 0:
+        raise ValueError("Aspect ratio dimensions must be positive")
+    if image_width * ratio_height < image_height * ratio_width:
+        return (math.ceil(image_height * ratio_width / ratio_height), image_height)
+    return (image_width, math.ceil(image_width * ratio_height / ratio_width))

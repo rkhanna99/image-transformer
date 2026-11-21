@@ -1,6 +1,6 @@
 # Image Processing Toolkit
 
-A Flask image-processing service with a React workspace for metadata compositions, white print borders, dominant-color palettes, and QR code generation. The browser submits original files to the existing image-processing backend; generated previews and downloads come from backend output files.
+A Flask image-processing service with a React workspace for metadata compositions, white print borders, dominant-color palettes, and QR code generation. Metadata and Palette use bounded server renders for live previews; Border uses local browser geometry; QR previews use the existing encoder. Generate continues to create the full-resolution or downloadable artifact.
 See [IMPLEMENTATION_HANDOFF.md](IMPLEMENTATION_HANDOFF.md) for the detailed frontend/backend contracts and safe test guidance.
 
 ## Local development
@@ -36,7 +36,9 @@ For a standalone production deployment, use the independent production Compose f
 docker compose -f docker-compose.prod.yml up --build -d
 ```
 
-It builds the React assets in a Node 22 stage and serves them from the Python runtime with one Gunicorn worker and four request threads. Named volumes persist job records and uploaded/generated files across container recreation. One application replica is required by the current in-process job queue.
+It builds the React assets in a Node 22 stage and serves them from the Python runtime with one Gunicorn worker and four request threads. One application replica is required by the current in-process job queue.
+
+On normal server shutdown, the app removes the per-job directories under `static/uploads/jobs` (or `TOOLKIT_UPLOAD_ROOT`). Download anything you want to keep before stopping the app. Development code reloads and Gunicorn worker recycling preserve downloads. The separate JSON records in `data/jobs` remain available on disk. The saved-result API and download links return HTTP 410 when a completed job's files have expired. A forced kill can leave artifacts for the next normal shutdown.
 
 ## Processing API
 
@@ -50,17 +52,34 @@ Exports preserve the entire oriented photo at its native resolution. Card and Fi
 
 Metadata requests accept `overlayStyle` (`original`, `card`, `overlay`, `film`), `themeTone` (`linen-light`, `slate-dark`), `showGpsCoordinates`, and `showColorStrip`. Defaults are `original`, `linen-light`, `true`, and `true`. JSON visibility values must be booleans; legacy multipart fields accept `true`/`false` strings, including indexed batch fields. Each metadata output records these four settings in `metadata_options`; older saved outputs display as Original. The new renderers bundle Plus Jakarta Sans and JetBrains Mono with their licenses, so exporting needs no font downloads.
 
-The React workspace starts empty, retains uploaded browser files until removed, and submits processing only from explicit Generate actions. Completed jobs remain available at their result URLs after refresh; browser upload drafts are session state and are not restored from a saved job.
+The React workspace starts empty and keeps the selected original in browser memory. The first Metadata or Palette preview stages that image on the server; QR stages an image only when it is selected as a reference. Preview sources are private to the browser session, expire after 30 minutes of inactivity, and are released when no longer needed. If staging is full, Generate falls back to the existing multipart upload. Border preview stays in the browser. Preview edits do not create jobs; only Generate does. Completed jobs use job-owned copies and remain available after preview-source expiry or refresh. Browser upload drafts are not restored from a saved job.
+
+Live previews use one remote preview request at a time in the active editor, keeping only the latest pending settings. Repeated Metadata previews reuse EXIF and palette analysis; Palette preview and its PNG export reuse the exact fit. When a staged source expires, the browser registers it once again and retries; QR and Palette can also fall back to their multipart reference/original upload routes.
+
+### Live preview API
+
+- `POST /api/preview-sources` accepts an `image` multipart file and returns an opaque `source_id`, oriented dimensions, and expiry. IDs are scoped to a signed browser session. Storage defaults to 100 MB per image, 100 megapixels, 20 sources, 1 GB total, and 30 minutes idle expiry. `TOOLKIT_PREVIEW_ROOT`, `TOOLKIT_PREVIEW_TTL_SECONDS`, `TOOLKIT_PREVIEW_MAX_SOURCE_BYTES`, `TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS`, `TOOLKIT_PREVIEW_MAX_TOTAL_BYTES`, and `TOOLKIT_PREVIEW_MAX_SOURCES` configure these limits.
+- `DELETE /api/preview-sources/<source_id>` releases an idle temporary source. Active readers finish before storage is removed. `GET /api/preview-sources/<source_id>/display` returns a cached oriented PNG bounded to 1200 pixels on its long edge.
+- `POST /api/previews/metadata` accepts JSON `{ "source_id", "revision", "settings" }` and returns a bounded JPEG. It does not create a job. Its input uses the same metadata design fields as export.
+- `POST /api/previews/palette` accepts JSON `{ "source_id", "count" }` and returns the exact ordered hex colors and frequencies. The count is 1–32; it does not create a job.
+- `/process-image` accepts either `image: File` or a staged `sourceId` in the JSON payload. `/process-images` accepts an ordered `images` manifest whose entries use either `sourceId` or `fileIndex` into the multipart `images` list. `/api/palette` accepts either an `image` file or `source_id`; `/api/qr-code` accepts either `reference_image` or `reference_source_id`.
+
+Legacy multipart processing requests remain supported. Source IDs are temporary storage handles; `clientImageId` remains the browser-side output correlation ID. A job copies staged bytes into its own folder before queueing, so its processing and downloads do not depend on preview storage lifetime.
 
 ## Checks
 
-Run the Python regression suite after installing `requirements.txt`:
+Install the app and test-only requirements to run the full regression suite and actual QR scan checks:
 
 ```sh
+pip install -r requirements.txt -r requirements-test.txt
 python -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-The job and QR API test modules set `TOOLKIT_JOB_STORE` and `TOOLKIT_UPLOAD_ROOT` to temporary directories before importing Flask, so test jobs never enter the local job store. The optional Chrome workflow uses the built UI and needs Node 22 and Chrome:
+`requirements-test.txt` adds OpenCV for QR decoding in tests only; the production image continues to install `requirements.txt` alone.
+
+The live-preview API contracts and workstation performance evidence are recorded in [LIVE_PREVIEW_BASELINE.md](LIVE_PREVIEW_BASELINE.md). Its image fixtures are synthetic and its memory measurements are not deployment limits; `docker-compose.prod.yml` currently does not set CPU or memory caps.
+
+The API tests set job, upload, and preview-source storage to temporary directories before importing Flask, so test artifacts stay out of repository storage. The optional Chrome workflow uses the built UI and needs Node 22 and Chrome:
 
 ```sh
 cd frontend && pnpm build
@@ -68,4 +87,4 @@ cd ..
 node tests/qr_code_browser.cjs
 ```
 
-The browser check starts Flask with temporary job and upload storage. To check an already running disposable server, set `TOOLKIT_BASE_URL` to its local URL.
+The browser check starts Flask with temporary job, upload, and preview-source storage. It covers live Metadata settings, source expiry/re-registration, cross-tool request serialization, local Border geometry, Palette preview/PNG reuse, QR edits during an in-flight encode, downloaded-byte equality and URL decoding, saved and historical results, stale-download handling, and narrow-screen controls. Set `PYTHON` to the test environment's interpreter and optionally `TOOLKIT_SCREENSHOT_PATH` to save a screenshot. To check an already running disposable server, set `TOOLKIT_BASE_URL` to its local URL.

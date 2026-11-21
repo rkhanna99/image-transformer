@@ -34,6 +34,7 @@ export function IntakeDropDock({
   };
 
   return (
+    <>
     <div
       onDragOver={(event) => {
         event.preventDefault();
@@ -128,5 +129,9 @@ export function IntakeDropDock({
         <Plus size={14} /> Add photos
       </button>
     </div>
+    <p data-testid="intake-preview-notice" className="px-1 text-xs leading-relaxed text-[var(--fg-muted)]">
+      Metadata and Palette previews send the selected photo to the server. QR sends it when used as a reference. Border stays in your browser unless it needs a server preview.
+    </p>
+    </>
   );
 }

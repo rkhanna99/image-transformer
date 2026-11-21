@@ -1,20 +1,23 @@
 import io
 import json
 import os
+from pathlib import Path
 import tempfile
 import time
 import unittest
 import zipfile
 from unittest.mock import patch
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 # App import runs interrupted-job recovery. Keep this module's app data isolated.
 _test_storage = tempfile.TemporaryDirectory(prefix="image-toolkit-api-tests-")
 os.environ["TOOLKIT_JOB_STORE"] = os.path.join(_test_storage.name, "jobs")
 os.environ["TOOLKIT_UPLOAD_ROOT"] = os.path.join(_test_storage.name, "uploads", "jobs")
+os.environ["TOOLKIT_PREVIEW_ROOT"] = os.path.join(_test_storage.name, "preview-sources")
 
-from app import app
+from app import app, job_store
+from services.job_uploads import clear_job_uploads
 
 
 def png_bytes(color: tuple[int, int, int]) -> bytes:
@@ -27,6 +30,39 @@ def png_bytes(color: tuple[int, int, int]) -> bytes:
 class ProcessingApiTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
+
+    def test_shutdown_clears_artifacts_and_reports_expired_downloads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            # Use a separate upload root so other tests' artifacts stay usable.
+            root = Path(temporary) / "uploads" / "jobs"
+            with patch("app.STATIC_UPLOAD_ROOT", root):
+                response = self.client.post("/api/palette", data={
+                    "image": (io.BytesIO(png_bytes((12, 34, 56))), "test.png"),
+                    "num_colors": "1",
+                })
+                self.assertEqual(response.status_code, 200)
+                job = response.get_json()
+                folder = root / job["id"]
+                self.assertTrue(folder.is_dir())
+                external = Path(temporary) / "external"
+                external.mkdir()
+                sentinel = external / "keep.txt"
+                sentinel.touch()
+                (folder / "link").symlink_to(external, target_is_directory=True)
+                (root / ("a" * 32)).symlink_to(external, target_is_directory=True)
+                keep = root / "unrelated"
+                keep.mkdir()
+
+                clear_job_uploads(root)
+                clear_job_uploads(root)
+
+                self.assertEqual(list(root.iterdir()), [keep])
+                self.assertTrue(sentinel.is_file())
+                self.assertTrue(job_store.job_path(job["id"]).exists())
+                for path in (job["status_url"], f"/download-all/{job['id']}",
+                             f"/download/{job['id']}/{job['download_filenames'][0]}"):
+                    with self.subTest(path=path):
+                        self.assertEqual(self.client.get(path).status_code, 410)
 
     def await_job(self, job_id: str):
         deadline = time.monotonic() + 10
@@ -103,6 +139,18 @@ class ProcessingApiTests(unittest.TestCase):
         self.assertEqual([output["client_image_id"] for output in job["outputs"]], ["left", "right"])
         self.assertNotEqual(job["outputs"][0]["output_path"], job["outputs"][1]["output_path"])
         self.assertTrue(all("metadata_options" not in output for output in job["outputs"]))
+        with Image.open(job["outputs"][0]["output_path"]) as output:
+            self.assertEqual(output.size, (102, 128))
+            self.assertEqual(output.convert("RGB").getpixel((3, 32)), (240, 20, 20))
+            self.assertEqual(output.convert("RGB").getpixel((2, 32)), (255, 255, 255))
+            self.assertEqual(output.convert("RGB").getpixel((3, 31)), (255, 255, 255))
+            self.assertEqual(ImageChops.difference(output.convert("RGB"), Image.new("RGB", output.size, "white")).getbbox(), (3, 32, 99, 96))
+        download = self.client.get(f"/download/{job['id']}/{job['outputs'][0]['output_filename']}")
+        try:
+            self.assertEqual(download.status_code, 200)
+            self.assertTrue(download.data)
+        finally:
+            download.close()
 
     def test_metadata_mixed_styles_persist_settings_and_natural_dimensions(self):
         entries = []

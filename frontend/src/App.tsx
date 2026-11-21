@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -14,14 +14,18 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import { ThreeHeroCanvas } from "./components/ThreeHeroCanvas";
-import { ThreeToolInspector } from "./components/ThreeToolInspector";
+import { BorderLivePreview } from "./components/BorderLivePreview";
 import { GenerateActions, RatioSelect, RATIO_OPTIONS, WandIcon } from "./components/ToolControls";
 import { IntakeDropDock } from "./components/IntakeDropDock";
 import {
   getJob,
+  registerPreviewSource,
+  releasePreviewSource,
   refreshJob,
+  requestMetadataPreview,
+  requestPalettePreview,
   requestQrCode,
+  resolveAddress,
   submitBorderBatch,
   submitMetadataBatch,
   submitMetadataImage,
@@ -31,6 +35,7 @@ import type {
   MetadataDraft,
   MetadataStyle,
   MetadataSubmission,
+  PalettePreviewResponse,
   ProcessingJob,
   QrCodeResult,
   ToolId,
@@ -42,6 +47,28 @@ type Draft = MetadataDraft;
 type Source = WorkspaceImage;
 type Job = ProcessingJob;
 type Artifact = { job: Job; index: number; fingerprint: string; imageId?: string; tool?: Tool };
+type MetadataPreviewJob = {
+  revision: number;
+  key: string;
+  source: Source;
+  settings: MetadataSubmission;
+  delayMs: number;
+  retryCount: number;
+};
+type MetadataPreviewController = {
+  revision: number;
+  active: boolean;
+  pending: MetadataPreviewJob | null;
+  timer: ReturnType<typeof setTimeout> | null;
+};
+type CachedMetadataPreview = { sourceId: string; url: string };
+type PalettePreviewJob = { revision: number; source: Source; count: number; key: string; delayMs: number; retryCount: number };
+type PalettePreviewController = { revision: number; active: boolean; pending: PalettePreviewJob | null; timer: ReturnType<typeof setTimeout> | null };
+type QrPreviewJob = { revision: number; key: string; url: string; format: "PNG" | "JPEG"; transparent: boolean; useReference: boolean; referenceId: string; manualColors: boolean; colors: { foreground: string; background: string }; delayMs: number; retryCount: number };
+type QrPreviewController = { revision: number; active: boolean; pending: QrPreviewJob | null; timer: ReturnType<typeof setTimeout> | null };
+type QrPreviewState = { key: string; result: QrCodeResult };
+const ThreeHeroCanvas = lazy(() => import("./components/ThreeHeroCanvas").then((module) => ({ default: module.ThreeHeroCanvas })));
+const ThreeToolInspector = lazy(() => import("./components/ThreeToolInspector").then((module) => ({ default: module.ThreeToolInspector })));
 const routes: Record<Tool, string> = {
   home: "/",
   metadata: "/metadata",
@@ -73,12 +100,21 @@ function defaultMetadataDraft(filename: string): Draft {
 function metadataStyleLabel(style: MetadataStyle = "original") {
   return metadataStyles.find((item) => item.value === style)?.label || "Original";
 }
+function isValidQrDraft(value: string) {
+  if (!value.trim() || /\s|[\u0000-\u001F]/.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password;
+  } catch {
+    return false;
+  }
+}
 const ratioOptions = RATIO_OPTIONS;
 const uid = () => crypto.randomUUID();
 function fingerprint(id: string, settings: unknown) {
   return `${id}:${JSON.stringify(settings)}`;
 }
-function metadataPayload(settings: Draft & { clientImageId: string }): MetadataSubmission {
+function metadataPayload(settings: Draft & { clientImageId: string; sourceId?: string; fileIndex?: number }): MetadataSubmission {
   const ratio = settings.aspectRatio;
   const custom = !ratioOptions.slice(0, -1).includes(ratio);
   return {
@@ -97,8 +133,48 @@ export default function App() {
   const [sources, setSources] = useState<Source[]>([]);
   const sourcesRef = useRef<Source[]>([]);
   const mountedRef = useRef(false);
+  const previousMetadataDraft = useRef<{ sourceId: string; draft: Draft } | null>(null);
   sourcesRef.current = sources;
+  const [metadataPreview, setMetadataPreview] = useState<{
+    sourceId: string;
+    key: string;
+    url: string;
+  } | null>(null);
+  const [metadataPreviewPending, setMetadataPreviewPending] = useState(false);
+  const [metadataPreviewError, setMetadataPreviewError] = useState("");
+  const [addressLookup, setAddressLookup] = useState<{
+    sourceId: string;
+    address: string;
+    status: "pending" | "resolved" | "error";
+    message?: string;
+  } | null>(null);
+  const addressLookupRevisions = useRef(new Map<string, number>());
+  const resolvedAddressBySource = useRef(new Map<string, string>());
+  const addressLookupPromises = useRef(new Map<string, {
+    address: string;
+    promise: Promise<{ latitude: number; longitude: number } | null>;
+  }>());
+  const metadataPreviewController = useRef<MetadataPreviewController>({
+    revision: 0,
+    active: false,
+    pending: null,
+    timer: null,
+  });
+  const remotePreviewActive = useRef(false);
+  const previewDispatchers = useRef<Partial<Record<Tool, () => void>>>({});
+  const metadataPreviewCache = useRef(new Map<string, CachedMetadataPreview>());
+  const previewSourceRegistrations = useRef(new Map<string, Promise<string | null>>());
+  const previewSourceUseCounts = useRef(new Map<string, number>());
+  const [palettePreview, setPalettePreview] = useState<PalettePreviewResponse | null>(null);
+  const [palettePreviewPending, setPalettePreviewPending] = useState(false);
+  const [palettePreviewError, setPalettePreviewError] = useState("");
+  const palettePreviewCache = useRef(new Map<string, PalettePreviewResponse>());
+  const palettePreviewController = useRef<PalettePreviewController>({ revision: 0, active: false, pending: null, timer: null });
+  const palettePointerActive = useRef(false);
+  const [paletteDispatchRevision, setPaletteDispatchRevision] = useState(0);
   const [selected, setSelected] = useState("");
+  const selectedPreviewIdentity = useRef({ tool, selected, pathname });
+  selectedPreviewIdentity.current = { tool, selected, pathname };
   const [dark, setDark] = useState(false);
   const [borderSize, setBorderSize] = useState(10);
   const [borderRatio, setBorderRatio] = useState("4:5");
@@ -116,6 +192,15 @@ export default function App() {
   const [qrResult, setQrResult] = useState<QrCodeResult | null>(null);
   const [qrResultKey, setQrResultKey] = useState("");
   const [qrDirty, setQrDirty] = useState(false);
+  const [qrManualColors, setQrManualColors] = useState(false);
+  const [qrPreview, setQrPreview] = useState<QrPreviewState | null>(null);
+  const [qrPreviewPending, setQrPreviewPending] = useState(false);
+  const [qrPreviewError, setQrPreviewError] = useState("");
+  const [qrRetryRevision, setQrRetryRevision] = useState(0);
+  const qrPreviewCache = useRef(new Map<string, QrCodeResult>());
+  const qrPreviewController = useRef<QrPreviewController>({ revision: 0, active: false, pending: null, timer: null });
+  const qrDraftKey = useRef("");
+  const qrPromotionKey = useRef("");
   const [artifacts, setArtifacts] = useState<Record<string, Artifact>>({});
   const [activeArtifact, setActiveArtifact] = useState<Artifact | null>(null);
   const [message, setMessage] = useState("");
@@ -134,6 +219,23 @@ export default function App() {
   const fileInput = useRef<HTMLInputElement>(null);
   const selectedSource = sources.find((item) => item.id === selected) || null;
   const toolKey = (t: Tool, id: string) => `${t}:${id}`;
+  const scheduleCurrentPreview = () => {
+    const identity = selectedPreviewIdentity.current;
+    const controller = identity.tool === "metadata"
+      ? metadataPreviewController.current
+      : identity.tool === "palette"
+        ? palettePreviewController.current
+        : identity.tool === "qrcode"
+          ? qrPreviewController.current
+          : null;
+    if (!controller?.pending || !previewDispatchers.current[identity.tool] || controller.timer) return;
+    const delay = controller.pending.delayMs;
+    controller.timer = setTimeout(() => {
+      controller.timer = null;
+      if (selectedPreviewIdentity.current.tool === identity.tool)
+        previewDispatchers.current[identity.tool]?.();
+    }, delay);
+  };
   const selectedArtifact = selectedSource ? artifacts[toolKey(tool, selectedSource.id)] : undefined;
   const shownUrl = selectedArtifact?.job.preview_urls[selectedArtifact.index] || "";
   const imageFor3d =
@@ -209,35 +311,19 @@ export default function App() {
   }, [savedJob, sources, selected]);
 
   const ingest = useCallback(
-    async (files: FileList | File[], targetTool?: Tool) => {
+    (files: FileList | File[], targetTool?: Tool) => {
       const items = Array.from(files).filter((file) => file.size > 0);
       if (!items.length) return;
-      const created: Source[] = await Promise.all(
-        items.map(async (file) => {
-          const id = uid();
-          const previewUrl = URL.createObjectURL(file);
-          let width: number | null = null;
-          let height: number | null = null;
-          try {
-            const bitmap = await createImageBitmap(file);
-            width = bitmap.width;
-            height = bitmap.height;
-            bitmap.close();
-          } catch {
-            /* Keep the original file available and show a placeholder. */
-          }
-          return {
-            id,
-            file,
-            previewUrl,
-            name: file.name,
-            fileSizeBytes: file.size,
-            width,
-            height,
-            metadataDraft: defaultMetadataDraft(file.name),
-          };
-        }),
-      );
+      const created: Source[] = items.map((file) => ({
+        id: uid(),
+        file,
+        previewUrl: URL.createObjectURL(file),
+        name: file.name,
+        fileSizeBytes: file.size,
+        width: null,
+        height: null,
+        metadataDraft: defaultMetadataDraft(file.name),
+      }));
       if (!mountedRef.current) {
         created.forEach((source) => URL.revokeObjectURL(source.previewUrl));
         return;
@@ -262,14 +348,50 @@ export default function App() {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (metadataPreviewController.current.timer) {
+        clearTimeout(metadataPreviewController.current.timer);
+        metadataPreviewController.current.timer = null;
+      }
+      metadataPreviewController.current.revision += 1;
+      metadataPreviewController.current.pending = null;
+      if (palettePreviewController.current.timer) {
+        clearTimeout(palettePreviewController.current.timer);
+        palettePreviewController.current.timer = null;
+      }
+      palettePreviewController.current.revision += 1;
+      palettePreviewController.current.pending = null;
+      if (qrPreviewController.current.timer) {
+        clearTimeout(qrPreviewController.current.timer);
+        qrPreviewController.current.timer = null;
+      }
+      qrPreviewController.current.revision += 1;
+      qrPreviewController.current.pending = null;
+      metadataPreviewCache.current.forEach((preview) => URL.revokeObjectURL(preview.url));
+      metadataPreviewCache.current.clear();
       sourcesRef.current.forEach((source) => URL.revokeObjectURL(source.previewUrl));
     };
   }, []);
   const removeSource = (id: string) => {
+    addressLookupRevisions.current.set(id, (addressLookupRevisions.current.get(id) || 0) + 1);
+    addressLookupPromises.current.delete(id);
+    resolvedAddressBySource.current.delete(id);
+    setAddressLookup((current) => current?.sourceId === id ? null : current);
+    const removed = sourcesRef.current.find((item) => item.id === id);
+    if (removed?.previewSourceId && !previewSourceUseCounts.current.has(removed.previewSourceId)) {
+      void releasePreviewSource(removed.previewSourceId).catch(() => {});
+    }
+    for (const [key, cached] of metadataPreviewCache.current) {
+      if (cached.sourceId === id) {
+        URL.revokeObjectURL(cached.url);
+        metadataPreviewCache.current.delete(key);
+      }
+    }
+    if (metadataPreview?.sourceId === id) setMetadataPreview(null);
     if (qrReferenceId === id) {
       setQrReferenceId("");
       setQrUseReference(false);
     }
+    sourcesRef.current = sourcesRef.current.filter((item) => item.id !== id);
     setSources((prev) => {
       const source = prev.find((item) => item.id === id);
       if (source) URL.revokeObjectURL(source.previewUrl);
@@ -283,13 +405,83 @@ export default function App() {
   };
   const updateDraft = <K extends keyof Draft,>(field: K, value: Draft[K]) => {
     if (!selectedSource) return;
+    const sourceId = selectedSource.id;
+    let clearResolvedCoordinates = false;
+    if (field === "address" || field === "latitude" || field === "longitude") {
+      addressLookupRevisions.current.set(sourceId, (addressLookupRevisions.current.get(sourceId) || 0) + 1);
+      addressLookupPromises.current.delete(sourceId);
+      setAddressLookup((current) => current?.sourceId === sourceId ? null : current);
+      if (field === "address") {
+        const resolvedAddress = resolvedAddressBySource.current.get(sourceId);
+        clearResolvedCoordinates = !!resolvedAddress && String(value).trim() !== resolvedAddress;
+        if (clearResolvedCoordinates) resolvedAddressBySource.current.delete(sourceId);
+      } else {
+        resolvedAddressBySource.current.delete(sourceId);
+      }
+    }
     setSources((prev) =>
       prev.map((source) =>
-        source.id === selectedSource.id
-          ? { ...source, metadataDraft: { ...source.metadataDraft, [field]: value } }
+        source.id === sourceId
+          ? {
+              ...source,
+              metadataDraft: {
+                ...source.metadataDraft,
+                [field]: value,
+                ...(clearResolvedCoordinates ? { latitude: "", longitude: "" } : {}),
+              },
+            }
           : source,
       ),
     );
+  };
+  const commitAddress = (source: Source): Promise<{ latitude: number; longitude: number } | null> => {
+    const address = source.metadataDraft.address.trim();
+    if (!address || (source.metadataDraft.latitude.trim() && source.metadataDraft.longitude.trim())) {
+      setAddressLookup((current) => current?.sourceId === source.id ? null : current);
+      return Promise.resolve(null);
+    }
+    const pending = addressLookupPromises.current.get(source.id);
+    if (pending?.address === address) return pending.promise;
+    const revision = (addressLookupRevisions.current.get(source.id) || 0) + 1;
+    addressLookupRevisions.current.set(source.id, revision);
+    setAddressLookup({ sourceId: source.id, address, status: "pending" });
+    let promise: Promise<{ latitude: number; longitude: number } | null>;
+    promise = resolveAddress(address).then((coordinates) => {
+      const latest = sourcesRef.current.find((item) => item.id === source.id);
+      if (
+        addressLookupRevisions.current.get(source.id) !== revision ||
+        !latest || latest.metadataDraft.address.trim() !== address
+      ) return null;
+      setSources((previous) => previous.map((item) => item.id === source.id
+        ? {
+            ...item,
+            metadataDraft: {
+              ...item.metadataDraft,
+              latitude: String(coordinates.latitude),
+              longitude: String(coordinates.longitude),
+            },
+          }
+        : item));
+      resolvedAddressBySource.current.set(source.id, address);
+      setAddressLookup({ sourceId: source.id, address, status: "resolved" });
+      return coordinates;
+    }).catch((error: unknown) => {
+      if (addressLookupRevisions.current.get(source.id) !== revision) return null;
+      const latest = sourcesRef.current.find((item) => item.id === source.id);
+      if (!latest || latest.metadataDraft.address.trim() !== address) return null;
+      setAddressLookup({
+        sourceId: source.id,
+        address,
+        status: "error",
+        message: error instanceof Error ? error.message : "Address lookup failed.",
+      });
+      return null;
+    }).finally(() => {
+      if (addressLookupPromises.current.get(source.id)?.promise === promise)
+        addressLookupPromises.current.delete(source.id);
+    });
+    addressLookupPromises.current.set(source.id, { address, promise });
+    return promise;
   };
   const updateArtifact = (t: Tool, id: string, artifact: Artifact) =>
     setArtifacts((prev) => ({ ...prev, [toolKey(t, id)]: artifact }));
@@ -411,35 +603,416 @@ export default function App() {
     }
   };
   const metaFingerprint = (source: Source) => fingerprint(source.id, source.metadataDraft);
+  const ensurePreviewSource = async (candidate: Source, force = false): Promise<string | null> => {
+    const currentSource = sourcesRef.current.find((item) => item.id === candidate.id);
+    if (!force && currentSource?.previewSourceId) return currentSource.previewSourceId;
+    const inFlight = previewSourceRegistrations.current.get(candidate.id);
+    if (inFlight) return inFlight;
+
+    const registration = registerPreviewSource(candidate.file)
+      .then((result) => {
+        if (!mountedRef.current || !sourcesRef.current.some((item) => item.id === candidate.id)) {
+          void releasePreviewSource(result.source_id).catch(() => {});
+          return null;
+        }
+        setSources((previousSources) =>
+          previousSources.map((item) =>
+            item.id === candidate.id
+              ? { ...item, previewSourceId: result.source_id, width: result.width, height: result.height }
+              : item,
+          ),
+        );
+        return result.source_id;
+      })
+      .finally(() => {
+        previewSourceRegistrations.current.delete(candidate.id);
+      });
+    previewSourceRegistrations.current.set(candidate.id, registration);
+    return registration;
+  };
+  const retainPreviewSource = (sourceId: string) => {
+    previewSourceUseCounts.current.set(
+      sourceId,
+      (previewSourceUseCounts.current.get(sourceId) || 0) + 1,
+    );
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const remaining = (previewSourceUseCounts.current.get(sourceId) || 1) - 1;
+      if (remaining > 0) {
+        previewSourceUseCounts.current.set(sourceId, remaining);
+        return;
+      }
+      previewSourceUseCounts.current.delete(sourceId);
+      if (!sourcesRef.current.some((source) => source.previewSourceId === sourceId))
+        void releasePreviewSource(sourceId).catch(() => {});
+    };
+  };
+  useEffect(() => {
+    const controller = metadataPreviewController.current;
+    controller.revision += 1;
+    const revision = controller.revision;
+    if (controller.timer) clearTimeout(controller.timer);
+    controller.timer = null;
+    controller.pending = null;
+
+    const source = selectedSource;
+    if (tool !== "metadata" || pathname.startsWith("/results/") || !source) {
+      setMetadataPreviewPending(false);
+      return;
+    }
+
+    const key = metaFingerprint(source);
+    const cached = metadataPreviewCache.current.get(key);
+    if (cached) {
+      metadataPreviewCache.current.delete(key);
+      metadataPreviewCache.current.set(key, cached);
+      setMetadataPreview({ sourceId: source.id, key, url: cached.url });
+      setMetadataPreviewPending(false);
+      setMetadataPreviewError("");
+      previousMetadataDraft.current = { sourceId: source.id, draft: source.metadataDraft };
+      return;
+    }
+
+    const previous = previousMetadataDraft.current;
+    const changedFields = previous?.sourceId === source.id
+      ? (Object.keys(source.metadataDraft) as Array<keyof Draft>).filter(
+          (field) => source.metadataDraft[field] !== previous.draft[field],
+        )
+      : [];
+    const textFields: Array<keyof Draft> = ["photoName", "address", "latitude", "longitude"];
+    const textOnlyChange = changedFields.length > 0 && changedFields.every((field) => textFields.includes(field));
+    previousMetadataDraft.current = { sourceId: source.id, draft: source.metadataDraft };
+    setMetadataPreviewError("");
+    setMetadataPreviewPending(true);
+
+    const job: MetadataPreviewJob = {
+      revision,
+      key,
+      source,
+      settings: metadataPayload({ ...source.metadataDraft, clientImageId: source.id }),
+      delayMs: textOnlyChange ? 200 : 0,
+      retryCount: 0,
+    };
+    controller.pending = job;
+
+    const isCurrent = (candidate: MetadataPreviewJob) => {
+      const identity = selectedPreviewIdentity.current;
+      const latestSource = sourcesRef.current.find((item) => item.id === candidate.source.id);
+      return (
+        mountedRef.current &&
+        controller.revision === candidate.revision &&
+        identity.tool === "metadata" &&
+        !identity.pathname.startsWith("/results/") &&
+        identity.selected === candidate.source.id &&
+        !!latestSource &&
+        metaFingerprint(latestSource) === candidate.key
+      );
+    };
+
+    const renderNext = () => {
+      if (controller.active || remotePreviewActive.current) return;
+      const currentJob = controller.pending;
+      if (!currentJob) return;
+      controller.pending = null;
+      controller.active = true;
+      remotePreviewActive.current = true;
+      const heldSourceIds = new Set<string>();
+      const holdSource = (sourceId: string) => {
+        if (!heldSourceIds.has(sourceId)) {
+          heldSourceIds.add(sourceId);
+          sourceReleases.push(retainPreviewSource(sourceId));
+        }
+      };
+      const sourceReleases: Array<() => void> = [];
+
+      void (async () => {
+        try {
+          let sourceId = await ensurePreviewSource(currentJob.source);
+          if (!sourceId || !isCurrent(currentJob)) return;
+          holdSource(sourceId);
+          let result: Blob;
+          try {
+            result = await requestMetadataPreview(sourceId, currentJob.revision, currentJob.settings);
+          } catch (error) {
+            if ((error as { status?: number }).status !== 404 || !isCurrent(currentJob)) throw error;
+            sourceId = await ensurePreviewSource(currentJob.source, true);
+            if (!sourceId || !isCurrent(currentJob)) return;
+            holdSource(sourceId);
+            result = await requestMetadataPreview(sourceId, currentJob.revision, currentJob.settings);
+          }
+          if (!isCurrent(currentJob)) return;
+
+          const previewUrl = URL.createObjectURL(result);
+          const oldPreview = metadataPreviewCache.current.get(currentJob.key);
+          if (oldPreview && oldPreview.url !== previewUrl) URL.revokeObjectURL(oldPreview.url);
+          metadataPreviewCache.current.delete(currentJob.key);
+          metadataPreviewCache.current.set(currentJob.key, {
+            sourceId: currentJob.source.id,
+            url: previewUrl,
+          });
+          while (metadataPreviewCache.current.size > 4) {
+            const oldestKey = metadataPreviewCache.current.keys().next().value;
+            if (!oldestKey) break;
+            const oldest = metadataPreviewCache.current.get(oldestKey);
+            if (oldest) URL.revokeObjectURL(oldest.url);
+            metadataPreviewCache.current.delete(oldestKey);
+          }
+          setMetadataPreview({ sourceId: currentJob.source.id, key: currentJob.key, url: previewUrl });
+          setMetadataPreviewError("");
+        } catch (error) {
+          if (isCurrent(currentJob)) {
+            if ((error as { status?: number }).status === 429 && currentJob.retryCount < 2) {
+              controller.pending = {
+                ...currentJob,
+                delayMs: 1000,
+                retryCount: currentJob.retryCount + 1,
+              };
+            } else {
+              setMetadataPreviewError(error instanceof Error ? error.message : "Metadata preview failed.");
+            }
+          }
+        } finally {
+          sourceReleases.forEach((release) => release());
+          controller.active = false;
+          remotePreviewActive.current = false;
+          scheduleCurrentPreview();
+          if (!controller.pending && isCurrent(currentJob)) setMetadataPreviewPending(false);
+        }
+      })();
+    };
+
+    previewDispatchers.current.metadata = renderNext;
+    controller.timer = setTimeout(() => {
+      controller.timer = null;
+      renderNext();
+    }, job.delayMs);
+    return () => {
+      if (controller.timer) clearTimeout(controller.timer);
+      controller.timer = null;
+      if (previewDispatchers.current.metadata === renderNext)
+        delete previewDispatchers.current.metadata;
+    };
+  }, [tool, pathname, selected, selectedSource?.metadataDraft]);
+
+  useEffect(() => {
+    const controller = palettePreviewController.current;
+    controller.revision += 1;
+    const revision = controller.revision;
+    if (controller.timer) clearTimeout(controller.timer);
+    controller.timer = null;
+    controller.pending = null;
+
+    const source = selectedSource;
+    if (tool !== "palette" || pathname.startsWith("/results/") || !source) {
+      setPalettePreviewPending(false);
+      return;
+    }
+
+    const key = `${source.id}:${paletteCount}`;
+    const cached = palettePreviewCache.current.get(key);
+    if (cached && (!source.previewSourceId || cached.source_id === source.previewSourceId)) {
+      palettePreviewCache.current.delete(key);
+      palettePreviewCache.current.set(key, cached);
+      setPalettePreview(cached);
+      setPalettePreviewPending(false);
+      setPalettePreviewError("");
+      return;
+    }
+    if (palettePointerActive.current) return;
+
+    setPalettePreviewPending(true);
+    setPalettePreviewError("");
+    controller.pending = {
+      revision,
+      source,
+      count: paletteCount,
+      key,
+      delayMs: 250,
+      retryCount: 0,
+    };
+
+    const isCurrent = (candidate: PalettePreviewJob) => {
+      const identity = selectedPreviewIdentity.current;
+      return mountedRef.current && controller.revision === candidate.revision &&
+        identity.tool === "palette" && !identity.pathname.startsWith("/results/") &&
+        identity.selected === candidate.source.id &&
+        `${candidate.source.id}:${paletteCount}` === candidate.key;
+    };
+
+    const runNext = () => {
+      if (controller.active || remotePreviewActive.current) return;
+      const candidate = controller.pending;
+      if (!candidate) return;
+      controller.pending = null;
+      controller.active = true;
+      remotePreviewActive.current = true;
+      const heldSourceIds = new Set<string>();
+      const sourceReleases: Array<() => void> = [];
+      const holdSource = (sourceId: string) => {
+        if (!heldSourceIds.has(sourceId)) {
+          heldSourceIds.add(sourceId);
+          sourceReleases.push(retainPreviewSource(sourceId));
+        }
+      };
+      void (async () => {
+        try {
+          let sourceId = await ensurePreviewSource(candidate.source);
+          if (!sourceId || !isCurrent(candidate)) return;
+          holdSource(sourceId);
+          let result: PalettePreviewResponse;
+          try {
+            result = await requestPalettePreview(sourceId, candidate.count);
+          } catch (error) {
+            if ((error as { status?: number }).status !== 404 || !isCurrent(candidate)) throw error;
+            sourceId = await ensurePreviewSource(candidate.source, true);
+            if (!sourceId || !isCurrent(candidate)) return;
+            holdSource(sourceId);
+            result = await requestPalettePreview(sourceId, candidate.count);
+          }
+          if (!isCurrent(candidate)) return;
+          palettePreviewCache.current.delete(candidate.key);
+          palettePreviewCache.current.set(candidate.key, result);
+          while (palettePreviewCache.current.size > 12) {
+            const oldest = palettePreviewCache.current.keys().next().value;
+            if (!oldest) break;
+            palettePreviewCache.current.delete(oldest);
+          }
+          setPalettePreview(result);
+          setPalettePreviewError("");
+        } catch (error) {
+          if (isCurrent(candidate)) {
+            if ((error as { status?: number }).status === 429 && candidate.retryCount < 2) {
+              controller.pending = { ...candidate, delayMs: 1000, retryCount: candidate.retryCount + 1 };
+            } else {
+              setPalettePreviewError(error instanceof Error ? error.message : "Palette preview failed.");
+            }
+          }
+        } finally {
+          sourceReleases.forEach((release) => release());
+          controller.active = false;
+          remotePreviewActive.current = false;
+          scheduleCurrentPreview();
+          if (!controller.pending && isCurrent(candidate)) setPalettePreviewPending(false);
+        }
+      })();
+    };
+
+    previewDispatchers.current.palette = runNext;
+    controller.timer = setTimeout(() => {
+      controller.timer = null;
+      runNext();
+    }, controller.pending.delayMs);
+    return () => {
+      if (controller.timer) clearTimeout(controller.timer);
+      controller.timer = null;
+      if (previewDispatchers.current.palette === runNext)
+        delete previewDispatchers.current.palette;
+    };
+  }, [tool, pathname, selected, selectedSource?.previewSourceId, paletteCount, paletteDispatchRevision]);
+
   const generateMetadata = async (all: boolean) => {
     const chosen = all ? sources : selectedSource ? [selectedSource] : [];
     if (!chosen.length) return;
     setBusy(true);
     setMessage("");
-    const snapshots = chosen.map((source) => ({
+    const resolvedSources: Source[] = [];
+    for (const source of chosen) {
+      const draft = source.metadataDraft;
+      if (draft.address.trim() && (!draft.latitude.trim() || !draft.longitude.trim())) {
+        const coordinates = await commitAddress(source);
+        if (!coordinates) {
+          setBusy(false);
+          setMessage("Could not resolve the address. Edit it or enter both coordinates before generating.");
+          return;
+        }
+        resolvedSources.push({
+          ...source,
+          metadataDraft: {
+            ...draft,
+            latitude: String(coordinates.latitude),
+            longitude: String(coordinates.longitude),
+          },
+        });
+      } else {
+        resolvedSources.push(source);
+      }
+    }
+    const snapshots = resolvedSources.map((source) => ({
       source,
       settings: { ...source.metadataDraft, clientImageId: source.id },
       key: metaFingerprint(source),
     }));
-    try {
-      let job: Job;
-      if (all) {
-        job = await submitMetadataBatch(
-          snapshots.map(({ source }) => source.file),
-          { images: snapshots.map(({ settings }) => metadataPayload(settings)) },
-        );
-      } else {
-        const { source, settings } = snapshots[0];
-        job = await submitMetadataImage(source.file, metadataPayload(settings));
+    const stagedOverrides = new Map<string, string | null>();
+    const heldSourceIds = new Set<string>();
+    const releaseHolds: Array<() => void> = [];
+    const holdSource = (sourceId: string) => {
+      if (!heldSourceIds.has(sourceId)) {
+        heldSourceIds.add(sourceId);
+        releaseHolds.push(retainPreviewSource(sourceId));
       }
-      await startJob(
-        job,
-        "metadata",
-        snapshots.map(({ source, key }) => ({ id: source.id, key })),
-      );
+    };
+    const tryRegister = async (source: Source, force = false): Promise<string | null> => {
+      try {
+        return await ensurePreviewSource(source, force);
+      } catch {
+        return null;
+      }
+    };
+    const buildSubmission = () => {
+      const files: File[] = [];
+      const images = snapshots.map(({ source, settings }) => {
+        const stagedId = stagedOverrides.has(source.id)
+          ? stagedOverrides.get(source.id) || null
+          : source.previewSourceId || null;
+        if (stagedId) {
+          holdSource(stagedId);
+          return metadataPayload({ ...settings, sourceId: stagedId });
+        }
+        if (!all) return metadataPayload(settings);
+        const fileIndex = files.length;
+        files.push(source.file);
+        return metadataPayload({ ...settings, fileIndex });
+      });
+      if (!all && images.length && !images[0].sourceId) files.push(chosen[0].file);
+      return { files, images };
+    };
+    let submittedJob: Job | null = null;
+    try {
+      const activeSource = snapshots.find(({ source }) => source.id === selected)?.source;
+      if (activeSource && !activeSource.previewSourceId) {
+        stagedOverrides.set(activeSource.id, await tryRegister(activeSource));
+      }
+      const submit = (submission: ReturnType<typeof buildSubmission>) => all
+        ? submitMetadataBatch(submission.files, { images: submission.images })
+        : submitMetadataImage(submission.files[0] || null, submission.images[0]);
+      try {
+        submittedJob = await submit(buildSubmission());
+      } catch (error) {
+        if ((error as { status?: number }).status !== 404) throw error;
+        // Expired or foreign staged IDs are re-registered once. If staging is
+        // unavailable, the original browser-owned files remain a valid fallback.
+        for (const { source } of snapshots) {
+          const stagedId = stagedOverrides.has(source.id)
+            ? stagedOverrides.get(source.id)
+            : source.previewSourceId || null;
+          if (stagedId) stagedOverrides.set(source.id, await tryRegister(source, true));
+        }
+        submittedJob = await submit(buildSubmission());
+      }
     } catch (error) {
       setBusy(false);
       setMessage(error instanceof Error ? error.message : "Metadata generation failed.");
+    } finally {
+      releaseHolds.forEach((release) => release());
+    }
+    if (submittedJob) {
+      await startJob(
+        submittedJob,
+        "metadata",
+        snapshots.map(({ source, key }) => ({ id: source.id, key })),
+      );
     }
   };
   const generateBorder = async (all: boolean) => {
@@ -448,11 +1021,57 @@ export default function App() {
     setBusy(true);
     setMessage("");
     const key = fingerprint(tool, { borderSize, borderRatio });
+    const stagedIds = await Promise.all(chosen.map(async (source) => {
+      if (source.previewSourceId) return source.previewSourceId;
+      try {
+        return await ensurePreviewSource(source);
+      } catch {
+        return null;
+      }
+    }));
+    const buildSubmission = () => {
+      const files: File[] = [];
+      const sourceIds = chosen.map((source, index) => {
+        const sourceId = stagedIds[index];
+        if (sourceId) return sourceId;
+        files.push(source.file);
+        return null;
+      });
+      return {
+        files,
+        payload: {
+          clientImageIds: chosen.map((source) => source.id),
+          sourceIds,
+          borderSize,
+          aspectRatio: borderRatio,
+        },
+      };
+    };
+    let releaseHolds: Array<() => void> = [];
     try {
-      const job = await submitBorderBatch(
-        chosen.map((source) => source.file),
-        { clientImageIds: chosen.map((source) => source.id), borderSize, aspectRatio: borderRatio },
-      );
+      const submit = () => {
+        releaseHolds = [...new Set(stagedIds.filter((value): value is string => !!value))]
+          .map((sourceId) => retainPreviewSource(sourceId));
+        const submission = buildSubmission();
+        return submitBorderBatch(submission.files, submission.payload);
+      };
+      let job: Job;
+      try {
+        job = await submit();
+      } catch (error) {
+        if ((error as { status?: number }).status !== 404) throw error;
+        releaseHolds.forEach((release) => release());
+        releaseHolds = [];
+        for (let index = 0; index < chosen.length; index += 1) {
+          if (!stagedIds[index]) continue;
+          try {
+            stagedIds[index] = await ensurePreviewSource(chosen[index], true);
+          } catch {
+            stagedIds[index] = null;
+          }
+        }
+        job = await submit();
+      }
       await startJob(
         job,
         "border",
@@ -464,6 +1083,8 @@ export default function App() {
     } catch (error) {
       setBusy(false);
       setMessage(error instanceof Error ? error.message : "Border generation failed.");
+    } finally {
+      releaseHolds.forEach((release) => release());
     }
   };
   const generatePalette = async () => {
@@ -473,7 +1094,38 @@ export default function App() {
     const source = selectedSource;
     const key = fingerprint(source.id, { paletteCount });
     try {
-      const job = await submitPalette(source.file, paletteCount, source.id);
+      let sourceId = source.previewSourceId;
+      if (!sourceId) {
+        try { sourceId = await ensurePreviewSource(source) || undefined; }
+        catch { sourceId = undefined; }
+      }
+      let job: Job;
+      let releaseSource = sourceId ? retainPreviewSource(sourceId) : null;
+      try {
+        try {
+          job = await submitPalette(sourceId ? null : source.file, paletteCount, source.id, sourceId);
+        } catch (error) {
+          if (!sourceId || (error as { status?: number }).status !== 404) throw error;
+          let replacementId: string | undefined;
+          try { replacementId = await ensurePreviewSource(source, true) || undefined; }
+          catch { replacementId = undefined; }
+          if (replacementId) {
+            const releaseReplacement = retainPreviewSource(replacementId);
+            try {
+              job = await submitPalette(null, paletteCount, source.id, replacementId);
+            } catch (retryError) {
+              if ((retryError as { status?: number }).status !== 404) throw retryError;
+              job = await submitPalette(source.file, paletteCount, source.id);
+            } finally {
+              releaseReplacement();
+            }
+          } else {
+            job = await submitPalette(source.file, paletteCount, source.id);
+          }
+        }
+      } finally {
+        releaseSource?.();
+      }
       if (sourcesRef.current.some((item) => item.id === source.id))
         updateArtifact("palette", source.id, {
           job,
@@ -492,50 +1144,243 @@ export default function App() {
   const qrSettingsKey = fingerprint("qr", {
     url: qrUrl,
     useReference: qrUseReference,
-    referenceId: qrReferenceId,
+    referenceId: qrUseReference ? qrReferenceId : "",
     format: qrFormat,
     transparent: qrTransparent,
+    manualColors: qrManualColors,
+    colors: qrManualColors ? qrColors : null,
   });
+  qrDraftKey.current = qrSettingsKey;
   const qrStale = !!qrResult && qrResultKey !== qrSettingsKey;
-  const generateQr = async (applyColors = false) => {
-    setBusy(true);
+  const currentQrPreview = !isValidQrDraft(qrUrl)
+    ? null
+    : qrPreview?.key === qrSettingsKey
+      ? qrPreview.result
+      : qrResultKey === qrSettingsKey
+        ? qrResult
+        : null;
+  const promoteQrResult = (key: string, result: QrCodeResult) => {
+    qrPromotionKey.current = "";
+    setQrResult(result);
+    setQrResultKey(key);
+    setQrDirty(false);
     setMessage("");
-    const requestKey = qrSettingsKey;
-    const requestUrl = qrUrl;
-    const requestFormat = qrFormat;
-    const requestTransparent = qrTransparent;
-    const requestReferenceId = qrReferenceId;
-    const requestUseReference = qrUseReference;
-    const requestColors = { ...qrColors };
-    const form = new FormData();
-    form.append("url", requestUrl);
-    form.append("format", requestFormat.toLowerCase());
-    form.append("transparent_background", String(requestTransparent));
-    if (!applyColors && requestUseReference && requestReferenceId) {
-      const ref = sources.find((item) => item.id === requestReferenceId);
-      if (ref) form.append("reference_image", ref.file);
-    }
-    if (applyColors) {
-      form.append("foreground", qrColors.foreground);
-      form.append("background", qrColors.background);
-    }
-    try {
-      const data = await requestQrCode(form);
-      setQrResult(data);
-      setQrResultKey(requestKey);
-      const colorsChanged =
-        qrColors.foreground !== requestColors.foreground ||
-        qrColors.background !== requestColors.background;
-      if (!colorsChanged) setQrColors({ foreground: data.foreground, background: data.background });
-      if (!applyColors)
-        setQrInitialColors({ foreground: data.foreground, background: data.background });
-      setQrDirty(colorsChanged);
-      setBusy(false);
-    } catch (error) {
-      setBusy(false);
-      setMessage(error instanceof Error ? error.message : "QR generation failed.");
-    }
   };
+  const generateQr = () => {
+    if (!isValidQrDraft(qrUrl)) {
+      setQrPreviewError(qrUrl.trim() ? "Enter an absolute HTTP(S) URL with a hostname." : "Enter a URL to create a QR code.");
+      return;
+    }
+    const key = qrSettingsKey;
+    const visible = qrPreviewCache.current.get(key) || (qrPreview?.key === key ? qrPreview.result : null);
+    if (visible) {
+      promoteQrResult(key, visible);
+      return;
+    }
+    qrPromotionKey.current = key;
+    setQrPreviewError("");
+    setMessage("Preparing the current QR preview for download…");
+    if (!qrPreviewPending) setQrRetryRevision((revision) => revision + 1);
+  };
+
+  useEffect(() => {
+    const controller = qrPreviewController.current;
+    controller.revision += 1;
+    const revision = controller.revision;
+    if (controller.timer) clearTimeout(controller.timer);
+    controller.timer = null;
+    controller.pending = null;
+
+    if (qrPromotionKey.current && qrPromotionKey.current !== qrSettingsKey) qrPromotionKey.current = "";
+    if (tool !== "qrcode" || pathname.startsWith("/results/")) {
+      setQrPreviewPending(false);
+      return;
+    }
+    const trimmedUrl = qrUrl.trim();
+    if (!trimmedUrl) {
+      setQrPreviewPending(false);
+      setQrPreviewError("");
+      setQrPreview(null);
+      setQrResult(null);
+      setQrResultKey("");
+      return;
+    }
+    if (!isValidQrDraft(qrUrl)) {
+      setQrPreviewPending(false);
+      setQrPreviewError("Enter an absolute HTTP(S) URL with a hostname.");
+      return;
+    }
+
+    const key = qrSettingsKey;
+    const cached = qrPreviewCache.current.get(key);
+    if (cached) {
+      qrPreviewCache.current.delete(key);
+      qrPreviewCache.current.set(key, cached);
+      setQrPreview({ key, result: cached });
+      setQrPreviewPending(false);
+      setQrPreviewError("");
+      if (!qrManualColors) {
+        setQrColors({ foreground: cached.foreground, background: cached.background });
+        setQrInitialColors({ foreground: cached.foreground, background: cached.background });
+      }
+      if (qrPromotionKey.current === key) promoteQrResult(key, cached);
+      return;
+    }
+
+    setQrPreviewPending(true);
+    setQrPreviewError("");
+    controller.pending = {
+      revision,
+      key,
+      url: qrUrl,
+      format: qrFormat,
+      transparent: qrTransparent,
+      useReference: qrUseReference,
+      referenceId: qrReferenceId,
+      manualColors: qrManualColors,
+      colors: { ...qrColors },
+      delayMs: 200,
+      retryCount: 0,
+    };
+
+    const isCurrent = (candidate: QrPreviewJob) => {
+      const identity = selectedPreviewIdentity.current;
+      return mountedRef.current && controller.revision === candidate.revision &&
+        identity.tool === "qrcode" && !identity.pathname.startsWith("/results/") &&
+        qrDraftKey.current === candidate.key;
+    };
+    const runNext = () => {
+      if (controller.active || remotePreviewActive.current) return;
+      const candidate = controller.pending;
+      if (!candidate) return;
+      controller.pending = null;
+      controller.active = true;
+      remotePreviewActive.current = true;
+      void (async () => {
+        try {
+          const form = new FormData();
+          form.append("url", candidate.url);
+          form.append("format", candidate.format.toLowerCase());
+          form.append("transparent_background", String(candidate.transparent));
+          if (candidate.manualColors) {
+            form.append("foreground", candidate.colors.foreground);
+            form.append("background", candidate.colors.background);
+          }
+          if (candidate.useReference && candidate.referenceId) {
+            const reference = sourcesRef.current.find((item) => item.id === candidate.referenceId);
+            if (!reference) throw new Error("Choose an available reference image.");
+            const heldIds = new Set<string>();
+            const releaseHolds: Array<() => void> = [];
+            const holdSource = (sourceId: string) => {
+              if (!heldIds.has(sourceId)) {
+                heldIds.add(sourceId);
+                releaseHolds.push(retainPreviewSource(sourceId));
+              }
+            };
+            const useUploadedReference = () => {
+              form.delete("reference_source_id");
+              form.set("reference_image", reference.file);
+            };
+            try {
+              let sourceId: string | null = null;
+              try {
+                sourceId = await ensurePreviewSource(reference);
+              } catch {
+                // A QR preview can use the existing multipart path when staging is full.
+              }
+              if (!isCurrent(candidate)) return;
+              let result: QrCodeResult;
+              if (!sourceId) {
+                useUploadedReference();
+                result = await requestQrCode(form);
+              } else {
+                holdSource(sourceId);
+                form.append("reference_source_id", sourceId);
+                try {
+                  result = await requestQrCode(form);
+                } catch (error) {
+                  if ((error as { status?: number }).status !== 404 || !isCurrent(candidate)) throw error;
+                  let replacementId: string | null = null;
+                  try {
+                    replacementId = await ensurePreviewSource(reference, true);
+                  } catch {
+                    // Fall through to the existing multipart reference upload.
+                  }
+                  if (!isCurrent(candidate)) return;
+                  if (replacementId) {
+                    holdSource(replacementId);
+                    form.set("reference_source_id", replacementId);
+                    try {
+                      result = await requestQrCode(form);
+                    } catch (retryError) {
+                      if ((retryError as { status?: number }).status !== 404) throw retryError;
+                      useUploadedReference();
+                      result = await requestQrCode(form);
+                    }
+                  } else {
+                    useUploadedReference();
+                    result = await requestQrCode(form);
+                  }
+                }
+              }
+              if (!isCurrent(candidate)) return;
+              publishQrPreview(candidate, result);
+            } finally {
+              releaseHolds.forEach((release) => release());
+            }
+          } else {
+            const result = await requestQrCode(form);
+            if (!isCurrent(candidate)) return;
+            publishQrPreview(candidate, result);
+          }
+        } catch (error) {
+          if (isCurrent(candidate)) {
+            if ((error as { status?: number }).status === 429 && candidate.retryCount < 2) {
+              controller.pending = { ...candidate, delayMs: 1000, retryCount: candidate.retryCount + 1 };
+            } else {
+              setQrPreviewError(error instanceof Error ? error.message : "QR preview failed.");
+            }
+          }
+        } finally {
+          controller.active = false;
+          remotePreviewActive.current = false;
+          scheduleCurrentPreview();
+          if (!controller.pending && isCurrent(candidate)) setQrPreviewPending(false);
+        }
+      })();
+    };
+    const publishQrPreview = (candidate: QrPreviewJob, result: QrCodeResult) => {
+      qrPreviewCache.current.delete(candidate.key);
+      qrPreviewCache.current.set(candidate.key, result);
+      while (qrPreviewCache.current.size > 6) {
+        const oldest = qrPreviewCache.current.keys().next().value;
+        if (!oldest) break;
+        qrPreviewCache.current.delete(oldest);
+      }
+      setQrPreview({ key: candidate.key, result });
+      setQrPreviewError("");
+      if (!candidate.manualColors) {
+        setQrColors({ foreground: result.foreground, background: result.background });
+        setQrInitialColors({ foreground: result.foreground, background: result.background });
+      }
+      setQrDirty(false);
+      if (qrPromotionKey.current === candidate.key) {
+        promoteQrResult(candidate.key, result);
+        setMessage("");
+      }
+    };
+    previewDispatchers.current.qrcode = runNext;
+    controller.timer = setTimeout(() => {
+      controller.timer = null;
+      runNext();
+    }, 200);
+    return () => {
+      if (controller.timer) clearTimeout(controller.timer);
+      controller.timer = null;
+      if (previewDispatchers.current.qrcode === runNext)
+        delete previewDispatchers.current.qrcode;
+    };
+  }, [tool, pathname, qrSettingsKey, qrRetryRevision]);
   const retryJob = async (jobId: string) => {
     const recovery = recoveryJobs[jobId];
     if (!recovery || busy) return;
@@ -672,13 +1517,45 @@ export default function App() {
     : activeArtifact?.tool === tool
       ? activeArtifact.job
       : selectedArtifact?.job;
+  const currentMetadataPreview =
+    selectedSource &&
+    metadataPreview?.sourceId === selectedSource.id
+      ? metadataPreview.url
+      : "";
+  const currentMetadataArtifact =
+    !!selectedSource &&
+    !!selectedArtifact &&
+    selectedArtifact.fingerprint === metaFingerprint(selectedSource);
+  const currentBorderArtifact =
+    !!selectedSource &&
+    !!selectedArtifact &&
+    selectedArtifact.fingerprint === fingerprint(selectedSource.id, { borderSize, borderRatio });
+  const currentPaletteArtifact =
+    !!selectedSource && !!selectedArtifact &&
+    selectedArtifact.fingerprint === fingerprint(selectedSource.id, { paletteCount });
+  const currentPaletteColors = selectedSource && palettePreview &&
+    palettePreviewCache.current.get(`${selectedSource.id}:${paletteCount}`) === palettePreview
+    ? palettePreview.palette
+    : currentPaletteArtifact ? selectedArtifact?.job.palette || [] : [];
   const currentPreview =
     (isResults ? savedJob?.preview_urls[savedIndex] : "") ||
     (tool === "qrcode"
-      ? qrResult?.image_data_url || ""
+      ? currentQrPreview?.image_data_url || ""
       : compareOriginal && selectedSource
         ? selectedSource.previewUrl
-        : shownUrl);
+        : tool === "border"
+          ? currentBorderArtifact
+            ? shownUrl
+            : ""
+          : tool === "palette"
+            ? currentPaletteArtifact
+              ? shownUrl
+              : ""
+        : tool === "metadata" && selectedSource
+          ? currentMetadataArtifact
+            ? shownUrl
+            : currentMetadataPreview
+          : shownUrl);
   const artifactIsStale = (artifact: Artifact) => {
     const source = sources.find((item) => item.id === artifact.imageId);
     if (!source) return false;
@@ -712,6 +1589,10 @@ export default function App() {
 
   const resetMetadata = () => {
     if (!selectedSource) return;
+    addressLookupRevisions.current.set(selectedSource.id, (addressLookupRevisions.current.get(selectedSource.id) || 0) + 1);
+    addressLookupPromises.current.delete(selectedSource.id);
+    resolvedAddressBySource.current.delete(selectedSource.id);
+    setAddressLookup((current) => current?.sourceId === selectedSource.id ? null : current);
     setSources((previous) =>
       previous.map((source) =>
         source.id === selectedSource.id
@@ -729,12 +1610,14 @@ export default function App() {
     setQrTransparent(false);
     setQrUseReference(false);
     setQrReferenceId("");
+    setQrManualColors(false);
     setQrColors(qrInitialColors);
-    setQrDirty(
-      !!qrResult &&
-        (qrResult.foreground !== qrInitialColors.foreground ||
-          qrResult.background !== qrInitialColors.background),
-    );
+    setQrDirty(false);
+    setQrPreview(null);
+    setQrResult(null);
+    setQrResultKey("");
+    setQrPreviewError("");
+    setMessage("");
   };
 
   return (
@@ -770,6 +1653,7 @@ export default function App() {
             {(["home", "metadata", "border", "palette", "qrcode"] as Tool[]).map((item) => (
               <button
                 key={item}
+                  data-testid={`nav-${item}`}
                 onClick={() => navigateTool(item)}
                 className={`rounded-xl px-3 py-2 text-sm transition ${tool === item ? "bg-[var(--bg-subtle)] font-semibold" : "text-[var(--fg-secondary)] hover:bg-[var(--bg-subtle)]"}`}
               >
@@ -795,7 +1679,9 @@ export default function App() {
       {tool === "home" && !isResults ? (
         <main className="relative mx-auto flex min-h-[calc(100vh-120px)] w-full max-w-5xl flex-col justify-center px-4 py-10 sm:px-6">
           <div className="pointer-events-none fixed inset-0 z-0">
-            <ThreeHeroCanvas palette={[]} isDark={dark} />
+            <Suspense fallback={null}>
+              <ThreeHeroCanvas palette={[]} isDark={dark} />
+            </Suspense>
           </div>
           <div className="relative z-10 space-y-10">
             <div className="mx-auto max-w-xl space-y-3 text-center">
@@ -947,6 +1833,44 @@ export default function App() {
                   <div className="placeholder">
                     <span>This job has no generated images.</span>
                   </div>
+                ) : tool === "border" && selectedSource && !isResults && !compareOriginal && !currentBorderArtifact ? (
+                  <BorderLivePreview
+                    src={selectedSource.previewUrl}
+                    fallbackSrc={selectedSource.previewSourceId
+                      ? `/api/preview-sources/${encodeURIComponent(selectedSource.previewSourceId)}/display`
+                      : undefined}
+                    onRequestFallback={async () => {
+                      try {
+                        const sourceId = await ensurePreviewSource(selectedSource);
+                        return sourceId
+                          ? `/api/preview-sources/${encodeURIComponent(sourceId)}/display`
+                          : null;
+                      } catch {
+                        return null;
+                      }
+                    }}
+                    name={selectedSource.name}
+                    width={selectedSource.width}
+                    height={selectedSource.height}
+                    borderPercent={borderSize}
+                    ratio={borderRatio}
+                    onDimensions={(width, height) => setSources((items) => items.map((item) => item.id === selectedSource.id ? { ...item, width, height } : item))}
+                  />
+                ) : tool === "palette" && selectedSource && !compareOriginal && currentPaletteColors.length > 0 ? (
+                  <div
+                    data-testid="palette-live-preview"
+                    data-preview-count={paletteCount}
+                    className="grid max-w-full gap-2"
+                    style={{
+                      gridTemplateColumns: `repeat(${currentPaletteColors.length}, minmax(0, 1fr))`,
+                      width: `min(100%, ${currentPaletteColors.length * 65}vh)`,
+                      aspectRatio: `${currentPaletteColors.length} / 1`,
+                    }}
+                  >
+                    {currentPaletteColors.map((color) => (
+                      <div key={color.hex} className="aspect-square rounded-lg shadow-sm" title={`${color.hex} · ${(color.frequency * 100).toFixed(1)}%`} style={{ backgroundColor: color.hex }} />
+                    ))}
+                  </div>
                 ) : currentPreview ? (
                   <img
                     className="max-h-[65vh] max-w-full rounded-xl object-contain shadow-lg"
@@ -959,18 +1883,22 @@ export default function App() {
                           : "Backend generated preview"
                     }
                   />
-                ) : selectedSource?.width && tool !== "qrcode" ? (
+                ) : selectedSource && tool !== "qrcode" ? (
                   <img
                     className="max-h-[65vh] max-w-full rounded-xl object-contain"
                     src={selectedSource.previewUrl}
                     alt={selectedSource.name}
+                    onLoad={(event) => {
+                      const { naturalWidth, naturalHeight } = event.currentTarget;
+                      setSources((items) =>
+                        items.map((item) =>
+                          item.id === selectedSource.id
+                            ? { ...item, width: naturalWidth, height: naturalHeight }
+                            : item,
+                        ),
+                      );
+                    }}
                   />
-                ) : selectedSource && tool !== "qrcode" ? (
-                  <div className="placeholder">
-                    <FileImage size={42} />
-                    <span>Preview unavailable for this format</span>
-                    <small>The original file can still be submitted for processing.</small>
-                  </div>
                 ) : (
                   <div className="placeholder">
                     <Upload size={42} />
@@ -990,11 +1918,44 @@ export default function App() {
                   !currentPreview &&
                   tool !== "home" &&
                   tool !== "qrcode" &&
+                  tool !== "border" &&
+                  tool !== "metadata" &&
+                  tool !== "palette" &&
                   !isResults && (
                     <div className="absolute bottom-4 rounded-full bg-black/70 px-4 py-2 text-xs text-white">
                       Generate to create a preview
                     </div>
                   )}
+                {tool === "metadata" && !isResults && metadataPreviewPending && (
+                  <div className="absolute bottom-4 rounded-full bg-black/70 px-4 py-2 text-xs text-white">
+                    Updating live preview…
+                  </div>
+                )}
+                {tool === "palette" && !isResults && palettePreviewPending && (
+                  <div className="absolute bottom-4 rounded-full bg-black/70 px-4 py-2 text-xs text-white">
+                    Updating palette preview…
+                  </div>
+                )}
+                {tool === "palette" && !isResults && palettePreviewError && (
+                  <div className="absolute bottom-4 max-w-[90%] rounded-xl bg-amber-100 px-4 py-2 text-xs text-amber-950">
+                    Palette preview unavailable. {palettePreviewError}
+                  </div>
+                )}
+                {tool === "qrcode" && !isResults && qrPreviewPending && (
+                  <div className="absolute bottom-4 rounded-full bg-black/70 px-4 py-2 text-xs text-white">
+                    Updating live QR preview…
+                  </div>
+                )}
+                {tool === "qrcode" && !isResults && qrPreviewError && (
+                  <div className="absolute bottom-4 max-w-[90%] rounded-xl bg-amber-100 px-4 py-2 text-xs text-amber-950">
+                    Live QR preview unavailable. {qrPreviewError}
+                  </div>
+                )}
+                {tool === "metadata" && !isResults && metadataPreviewError && (
+                  <div className="absolute bottom-4 max-w-[90%] rounded-xl bg-amber-100 px-4 py-2 text-xs text-amber-950">
+                    Live preview unavailable. {metadataPreviewError}
+                  </div>
+                )}
                 <div className="absolute right-4 top-4 flex flex-wrap justify-end gap-2">
                   {selectedSource &&
                     selectedArtifact &&
@@ -1088,9 +2049,7 @@ export default function App() {
                   )}
                 </div>
               )}
-              {tool === "palette" &&
-                (selectedArtifact?.job.palette?.length ?? 0) > 0 &&
-                !isStale && (
+              {tool === "palette" && currentPaletteColors.length > 0 && (
                   <div className="card">
                     <div className="mb-4 flex items-center justify-between">
                       <h2 className="font-semibold">Extracted colors</h2>
@@ -1098,7 +2057,7 @@ export default function App() {
                         className="btn-secondary"
                         onClick={() =>
                           navigator.clipboard.writeText(
-                            selectedArtifact!.job.palette!.map((c) => c.hex).join("\n"),
+                            currentPaletteColors.map((c) => c.hex).join("\n"),
                           )
                         }
                       >
@@ -1106,7 +2065,7 @@ export default function App() {
                       </button>
                     </div>
                     <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                      {selectedArtifact!.job.palette!.map((color) => (
+                      {currentPaletteColors.map((color) => (
                         <div
                           key={color.hex}
                           className="overflow-hidden rounded-xl border border-[var(--border-subtle)]"
@@ -1124,26 +2083,26 @@ export default function App() {
                     </div>
                   </div>
                 )}
-              {tool === "qrcode" && qrResult && (
+              {tool === "qrcode" && currentQrPreview && (
                 <div className="card">
-                  <h2 className="mb-3 font-semibold">QR result</h2>
+                  <h2 className="mb-3 font-semibold">Live QR preview</h2>
                   <div className="flex flex-wrap items-center gap-3">
                     <img
-                      alt="QR result download preview"
-                      src={qrResult.image_data_url}
+                      alt="Live QR code preview"
+                      src={currentQrPreview.image_data_url}
                       className="h-40 w-40 rounded-lg border border-[var(--border-subtle)] bg-white p-2"
                     />
                     <div className="space-y-2 text-sm">
-                      <p>{qrResult.notice || "Generated with backend contrast selection."}</p>
-                      {qrResult.warning && <p className="text-amber-600">{qrResult.warning}</p>}
-                      <p>Contrast ratio: {qrResult.contrast_ratio}</p>
+                      <p>{currentQrPreview.notice || "Generated with backend contrast selection."}</p>
+                      {currentQrPreview.warning && <p className="text-amber-600">{currentQrPreview.warning}</p>}
+                      <p>Contrast ratio: {currentQrPreview.contrast_ratio}</p>
                       <button
                         data-testid="qr-download"
                         className="btn-primary"
-                        disabled={qrDirty || qrStale}
-                        onClick={() => saveBlob(qrResult.image_data_url, qrResult.filename)}
+                        disabled={!qrResult || qrDirty || qrStale}
+                        onClick={() => qrResult && saveBlob(qrResult.image_data_url, qrResult.filename)}
                       >
-                        <Download size={16} /> Download QR
+                        <Download size={16} /> Download generated QR
                       </button>
                     </div>
                   </div>
@@ -1157,14 +2116,16 @@ export default function App() {
                   >
                     <X />
                   </button>
-                  <ThreeToolInspector
-                    mode="print"
-                    sourceCanvas={printCanvas}
-                    renderVersion={0}
-                    palette={[]}
-                    pixelCloud={[]}
-                    isDark={dark}
-                  />
+                  <Suspense fallback={<div className="flex h-full items-center justify-center text-white">Loading print preview…</div>}>
+                    <ThreeToolInspector
+                      mode="print"
+                      sourceCanvas={printCanvas}
+                      renderVersion={0}
+                      palette={[]}
+                      pixelCloud={[]}
+                      isDark={dark}
+                    />
+                  </Suspense>
                 </div>
               )}
             </section>
@@ -1234,6 +2195,11 @@ export default function App() {
                       Reset
                     </button>
                   </div>
+                  {selectedSource && (
+                    <p className="text-xs leading-relaxed text-[var(--fg-secondary)]">
+                      Live preview sends this image to the renderer. Generate saves the full-resolution result.
+                    </p>
+                  )}
                   {selectedSource ? (
                     <>
                       <label className="field-label">
@@ -1248,11 +2214,35 @@ export default function App() {
                       <label className="field-label">
                         Location
                         <input
+                          data-testid="metadata-address"
                           className="field"
                           placeholder="Address or place name"
                           value={selectedSource.metadataDraft.address}
                           onChange={(e) => updateDraft("address", e.target.value)}
+                          onBlur={() => void commitAddress(selectedSource)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") {
+                              event.preventDefault();
+                              void commitAddress(selectedSource);
+                            }
+                          }}
                         />
+                        <span className="mt-1 block text-xs text-[var(--fg-muted)]">
+                          Leave the field or press Enter to look up coordinates.
+                        </span>
+                        {addressLookup?.sourceId === selectedSource.id && addressLookup.address === selectedSource.metadataDraft.address.trim() && (
+                          <span
+                            data-testid="metadata-location-status"
+                            aria-live="polite"
+                            className={`mt-1 block text-xs ${addressLookup.status === "error" ? "text-red-600" : "text-[var(--fg-secondary)]"}`}
+                          >
+                            {addressLookup.status === "pending"
+                              ? "Looking up coordinates…"
+                              : addressLookup.status === "resolved"
+                                ? "Coordinates filled from this address."
+                                : addressLookup.message}
+                          </span>
+                        )}
                       </label>
                       <div className="grid grid-cols-2 gap-2">
                         <label className="field-label">
@@ -1403,10 +2393,16 @@ export default function App() {
                       min="1"
                       max="32"
                       value={paletteCount}
+                      onPointerDown={() => { palettePointerActive.current = true; }}
+                      onPointerUp={() => { palettePointerActive.current = false; setPaletteDispatchRevision((revision) => revision + 1); }}
+                      onPointerCancel={() => { palettePointerActive.current = false; setPaletteDispatchRevision((revision) => revision + 1); }}
+                      onBlur={() => { if (palettePointerActive.current) { palettePointerActive.current = false; setPaletteDispatchRevision((revision) => revision + 1); } }}
+                      onKeyUp={() => setPaletteDispatchRevision((revision) => revision + 1)}
                       onChange={(e) => setPaletteCount(Number(e.target.value))}
                     />
                   </label>
                   <button
+                    data-testid="palette-generate"
                     disabled={!selectedSource || busy}
                     onClick={() => void generatePalette()}
                     className="btn-primary w-full"
@@ -1447,9 +2443,13 @@ export default function App() {
                       onChange={(e) => setQrUrl(e.target.value)}
                     />
                   </label>
+                  {!isValidQrDraft(qrUrl) && qrUrl.trim() && (
+                    <p className="text-xs text-rose-600" role="alert">Enter an absolute HTTP(S) URL with a hostname.</p>
+                  )}
                   <label className="field-label">
                     Reference image
                     <select
+                      data-testid="qr-reference"
                       className="field"
                       value={qrUseReference ? qrReferenceId : ""}
                       onChange={(e) => {
@@ -1492,75 +2492,76 @@ export default function App() {
                       Transparent background
                     </label>
                   )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <label className="field-label">
+                      Foreground
+                      <input
+                        data-testid="qr-foreground"
+                        type="color"
+                        className="field h-10 p-1"
+                        value={qrColors.foreground}
+                        disabled={busy}
+                        onChange={(e) => {
+                          setQrColors({ ...qrColors, foreground: e.target.value });
+                          setQrManualColors(true);
+                          setQrDirty(true);
+                        }}
+                      />
+                    </label>
+                    <label className="field-label">
+                      Background
+                      <input
+                        data-testid="qr-background"
+                        type="color"
+                        className="field h-10 p-1"
+                        value={qrColors.background}
+                        disabled={busy}
+                        onChange={(e) => {
+                          setQrColors({ ...qrColors, background: e.target.value });
+                          setQrManualColors(true);
+                          setQrDirty(true);
+                        }}
+                      />
+                    </label>
+                  </div>
+                  <button
+                    data-testid="qr-reset-colors"
+                    className="btn-secondary w-full"
+                    disabled={!qrManualColors}
+                    onClick={() => {
+                      setQrManualColors(false);
+                      setQrColors(qrInitialColors);
+                      setQrDirty(false);
+                    }}
+                  >
+                    Reset to automatic colors
+                  </button>
                   <button
                     data-testid="qr-generate"
                     className="btn-primary w-full"
-                    disabled={busy || !qrUrl.trim()}
-                    onClick={() => void generateQr(false)}
+                    disabled={busy || !isValidQrDraft(qrUrl)}
+                    onClick={generateQr}
                   >
-                    <WandIcon busy={busy} /> Generate QR
+                    <WandIcon busy={qrPreviewPending} /> {qrPreviewPending ? "Preparing preview…" : "Generate QR"}
                   </button>
+                  {qrPreviewPending && <p className="text-xs text-[var(--fg-muted)]">Updating the preview with the latest settings.</p>}
+                  {qrPreviewError && <p className="text-xs text-rose-600" role="alert">{qrPreviewError}</p>}
                   {qrResult && (
-                    <>
-                      {qrStale && (
-                        <p className="text-xs text-amber-600">
-                          QR settings changed — Generate again to refresh the result.
-                        </p>
-                      )}
-                      <div className="grid grid-cols-2 gap-2">
-                        <label className="field-label">
-                          Foreground
-                          <input
-                            data-testid="qr-foreground"
-                            type="color"
-                            className="field h-10 p-1"
-                            value={qrColors.foreground}
-                            disabled={qrStale || busy}
-                            onChange={(e) => {
-                              setQrColors({ ...qrColors, foreground: e.target.value });
-                              setQrDirty(true);
-                            }}
-                          />
-                        </label>
-                        <label className="field-label">
-                          Background
-                          <input
-                            data-testid="qr-background"
-                            type="color"
-                            className="field h-10 p-1"
-                            value={qrColors.background}
-                            disabled={qrStale || busy}
-                            onChange={(e) => {
-                              setQrColors({ ...qrColors, background: e.target.value });
-                              setQrDirty(true);
-                            }}
-                          />
-                        </label>
-                      </div>
-                      <button
-                        data-testid="qr-apply-colors"
-                        className="btn-primary w-full"
-                        disabled={!qrDirty || busy || qrStale}
-                        onClick={() => void generateQr(true)}
-                      >
-                        <Check size={16} /> Apply colors
-                      </button>
-                      <button
-                        data-testid="qr-reset-colors"
-                        className="btn-secondary w-full"
-                        disabled={qrStale}
-                        onClick={() => {
-                          setQrColors(qrInitialColors);
-                          setQrDirty(
-                            !!qrResult &&
-                              (qrResult.foreground !== qrInitialColors.foreground ||
-                                qrResult.background !== qrInitialColors.background),
-                          );
-                        }}
-                      >
-                        Reset colors
-                      </button>
-                    </>
+                    qrStale && (
+                      <p className="text-xs text-amber-600">
+                        QR settings changed — Generate again to refresh the downloadable result.
+                      </p>
+                    )
+                  )}
+                  {qrManualColors && (
+                    <button
+                      data-testid="qr-apply-colors"
+                      className="btn-secondary w-full"
+                      disabled={busy || !isValidQrDraft(qrUrl)}
+                      onClick={generateQr}
+                    >
+                      <Check size={16} /> Generate with these colors
+                    </button>
                   )}
                 </div>
               )}

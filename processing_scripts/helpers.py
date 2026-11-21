@@ -7,6 +7,7 @@ from PIL.ExifTags import TAGS, GPSTAGS
 from Pylette import extract_colors
 from Pylette import Palette
 from datetime import datetime
+from functools import lru_cache
 from timezonefinder import TimezoneFinder
 from typing import Any
 from math import gcd
@@ -15,12 +16,10 @@ from fractions import Fraction
 # Helper Functions
 # --------------------------------------------------------------------
 
-# Helper function to get image metadata and optionally add a location to the GPS metadata
-def get_image_metadata(image_path, latitude: float=None, longitude: float=None):
+# Helper function to read metadata without tying it to the current draft location.
+def get_raw_image_metadata(image_path):
     """
-    Extracts and returns cleaned metadata from an image file, with optional embedding of GPS coordinates 
-    into the image's EXIF data if latitude and longitude are provided. Adjusts for GPS data, shutter speed, 
-    and original timestamp formatting if necessary.
+    Extract and sanitize camera, capture-time, and GPS values once for reuse.
 
     Parameters:
         image_path (str): Path to the image file.
@@ -59,14 +58,6 @@ def get_image_metadata(image_path, latitude: float=None, longitude: float=None):
 
         # User-supplied coordinates describe this composition even when the
         # source file has no GPS information. Zero is a valid coordinate.
-        if latitude is not None and longitude is not None:
-            gps_metadata = {
-                "GPSLatitudeRef": "N" if latitude >= 0 else "S",
-                "GPSLatitude": to_dms(abs(latitude), "lat")[0],
-                "GPSLongitudeRef": "E" if longitude >= 0 else "W",
-                "GPSLongitude": to_dms(abs(longitude), "lon")[0],
-            }
-
         cleaned_metadata = {}
         for key, value in (metadata | gps_metadata).items():
             if isinstance(value, bytes):
@@ -84,11 +75,27 @@ def get_image_metadata(image_path, latitude: float=None, longitude: float=None):
                 datetime.strptime(capture_date, "%Y:%m:%d %H:%M:%S")
             except (TypeError, ValueError):
                 cleaned_metadata["DateTimeOriginal"] = None
-            else:
-                if latitude is not None and longitude is not None:
-                    cleaned_metadata["DateTimeOriginal"] = change_timezone((latitude, longitude), cleaned_metadata)
-
         return cleaned_metadata
+
+
+def apply_location_to_metadata(metadata: dict[str, Any], latitude: float = None, longitude: float = None):
+    """Apply user coordinates and their timezone-derived capture time to raw EXIF."""
+    result = dict(metadata)
+    if latitude is not None and longitude is not None:
+        result.update({
+            "GPSLatitudeRef": "N" if latitude >= 0 else "S",
+            "GPSLatitude": to_dms(abs(latitude), "lat")[0],
+            "GPSLongitudeRef": "E" if longitude >= 0 else "W",
+            "GPSLongitude": to_dms(abs(longitude), "lon")[0],
+        })
+        if result.get("DateTimeOriginal"):
+            result["DateTimeOriginal"] = change_timezone((latitude, longitude), result)
+    return result
+
+
+# Keep the existing entry point and its output behavior for current callers.
+def get_image_metadata(image_path, latitude: float = None, longitude: float = None):
+    return apply_location_to_metadata(get_raw_image_metadata(image_path), latitude, longitude)
 
 
 
@@ -133,6 +140,11 @@ def format_shutter_speed(ExposureTime: float) -> str:
     return rounded_speed
 
 
+@lru_cache(maxsize=1)
+def _timezone_finder():
+    return TimezoneFinder()
+
+
 # Helper function to update the DateTimeOriginal based on the coordinates of the picture
 def change_timezone(coordinates: tuple[float, float],  metadata: dict[str, Any]) -> str:
     """
@@ -157,7 +169,7 @@ def change_timezone(coordinates: tuple[float, float],  metadata: dict[str, Any])
     original_datetime_est = est.localize(original_datetime)
 
     # Find the timezone of the given coordinates
-    tf = TimezoneFinder()
+    tf = _timezone_finder()
     timezone_str = tf.timezone_at(lat=coordinates[0], lng=coordinates[1])
     if not timezone_str:
         print("Could not determine the timezone for the given coordinates")
@@ -178,11 +190,18 @@ def calculate_font_size(image, scale_factor):
     return font_size
 
 # Helper function that will make adjustments to the font size if we detect any overlapping text (Compare by line)
-def adjust_line_font(left_text: str, right_text: str, font_path: str, initial_font_size: int, image_width: int):
+def adjust_line_font(
+    left_text: str,
+    right_text: str,
+    font_path: str,
+    initial_font_size: int,
+    image_width: int,
+    min_font_size: int = 10,
+):
     # Set a default gap of 10 pixels and minimum font size
     gap = 10
     initial_font_size = max(1, int(initial_font_size))
-    min_font_size = min(10, initial_font_size)
+    min_font_size = min(max(1, min_font_size), initial_font_size)
 
     # Initilaize an ImageDraw object
     image = Image.new('RGB', (image_width, 100), color=(255, 255, 255))
@@ -232,7 +251,17 @@ def adjust_line_font(left_text: str, right_text: str, font_path: str, initial_fo
 
 
 # Helper function to create an image with metadata details and dimensions of orginal image (Optional Image name too)
-def generate_metadata_image(metadata: dict[str, Any], img_width: int, img_height: int, img_name: str=None, *, background=(255, 255, 255), foreground=(0, 0, 0), show_gps=True) -> Image:
+def generate_metadata_image(
+    metadata: dict[str, Any],
+    img_width: int,
+    img_height: int,
+    img_name: str = None,
+    *,
+    background=(255, 255, 255),
+    foreground=(0, 0, 0),
+    show_gps=True,
+    min_font_size: int = 10,
+) -> Image:
     """
     Creates an image overlay with metadata details, formatted according to the dimensions of the 
     original image. Optionally includes the image name and GPS metadata if provided.
@@ -303,7 +332,14 @@ def generate_metadata_image(metadata: dict[str, Any], img_width: int, img_height
     # Check if we need to adjust the font size based on the text length of the first line
     first_line_left = first_line_left or "Photo metadata"
     font_path = os.path.join(os.path.dirname(__file__), "..", "fonts", "timesbd.ttf")
-    adjusted_font_size, scale_factor = adjust_line_font(first_line_left, first_line_right, font_path, max(1, larger_font_size), img_width)
+    adjusted_font_size, scale_factor = adjust_line_font(
+        first_line_left,
+        first_line_right,
+        font_path,
+        max(1, larger_font_size),
+        img_width,
+        min_font_size,
+    )
     if adjusted_font_size != larger_font_size:
         print(f"Adjusted font size from {larger_font_size} to {adjusted_font_size} with scale factor {scale_factor}")
         # Recalculate the font sizes based on the new adjusted font size
