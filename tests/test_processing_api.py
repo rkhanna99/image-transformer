@@ -9,14 +9,7 @@ import zipfile
 from unittest.mock import patch
 
 from PIL import Image, ImageChops
-
-# App import runs interrupted-job recovery. Keep this module's app data isolated.
-_test_storage = tempfile.TemporaryDirectory(prefix="image-toolkit-api-tests-")
-os.environ["TOOLKIT_JOB_STORE"] = os.path.join(_test_storage.name, "jobs")
-os.environ["TOOLKIT_UPLOAD_ROOT"] = os.path.join(_test_storage.name, "uploads", "jobs")
-os.environ["TOOLKIT_PREVIEW_ROOT"] = os.path.join(_test_storage.name, "preview-sources")
-
-from app import app, job_store
+from application import create_app
 from services.job_uploads import clear_job_uploads
 
 
@@ -29,40 +22,50 @@ def png_bytes(color: tuple[int, int, int]) -> bytes:
 
 class ProcessingApiTests(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.storage = tempfile.TemporaryDirectory(prefix="image-toolkit-api-tests-")
+        self.app = create_app({
+            "TESTING": True,
+            "TOOLKIT_JOB_STORE": os.path.join(self.storage.name, "jobs"),
+            "TOOLKIT_UPLOAD_ROOT": os.path.join(self.storage.name, "uploads", "jobs"),
+            "TOOLKIT_PREVIEW_ROOT": os.path.join(self.storage.name, "preview-sources"),
+        }, serves_requests=False)
+        self.runtime = self.app.extensions["image_transformer"]
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        self.runtime.close()
+        self.storage.cleanup()
 
     def test_shutdown_clears_artifacts_and_reports_expired_downloads(self):
         with tempfile.TemporaryDirectory() as temporary:
-            # Use a separate upload root so other tests' artifacts stay usable.
-            root = Path(temporary) / "uploads" / "jobs"
-            with patch("app.STATIC_UPLOAD_ROOT", root):
-                response = self.client.post("/api/palette", data={
-                    "image": (io.BytesIO(png_bytes((12, 34, 56))), "test.png"),
-                    "num_colors": "1",
-                })
-                self.assertEqual(response.status_code, 200)
-                job = response.get_json()
-                folder = root / job["id"]
-                self.assertTrue(folder.is_dir())
-                external = Path(temporary) / "external"
-                external.mkdir()
-                sentinel = external / "keep.txt"
-                sentinel.touch()
-                (folder / "link").symlink_to(external, target_is_directory=True)
-                (root / ("a" * 32)).symlink_to(external, target_is_directory=True)
-                keep = root / "unrelated"
-                keep.mkdir()
+            root = self.runtime.upload_root
+            response = self.client.post("/api/palette", data={
+                "image": (io.BytesIO(png_bytes((12, 34, 56))), "test.png"),
+                "num_colors": "1",
+            })
+            self.assertEqual(response.status_code, 200)
+            job = response.get_json()
+            folder = root / job["id"]
+            self.assertTrue(folder.is_dir())
+            external = Path(temporary) / "external"
+            external.mkdir()
+            sentinel = external / "keep.txt"
+            sentinel.touch()
+            (folder / "link").symlink_to(external, target_is_directory=True)
+            (root / ("a" * 32)).symlink_to(external, target_is_directory=True)
+            keep = root / "unrelated"
+            keep.mkdir()
 
-                clear_job_uploads(root)
-                clear_job_uploads(root)
+            clear_job_uploads(root)
+            clear_job_uploads(root)
 
-                self.assertEqual(list(root.iterdir()), [keep])
-                self.assertTrue(sentinel.is_file())
-                self.assertTrue(job_store.job_path(job["id"]).exists())
-                for path in (job["status_url"], f"/download-all/{job['id']}",
-                             f"/download/{job['id']}/{job['download_filenames'][0]}"):
-                    with self.subTest(path=path):
-                        self.assertEqual(self.client.get(path).status_code, 410)
+            self.assertEqual(list(root.iterdir()), [keep])
+            self.assertTrue(sentinel.is_file())
+            self.assertTrue(self.runtime.job_store.job_path(job["id"]).exists())
+            for path in (job["status_url"], f"/download-all/{job['id']}",
+                         f"/download/{job['id']}/{job['download_filenames'][0]}"):
+                with self.subTest(path=path):
+                    self.assertEqual(self.client.get(path).status_code, 410)
 
     def await_job(self, job_id: str):
         deadline = time.monotonic() + 10
@@ -74,6 +77,19 @@ class ProcessingApiTests(unittest.TestCase):
                 return job
             time.sleep(0.02)
         self.fail(f"Job {job_id} did not finish in time")
+
+    def test_legacy_palette_form_keeps_its_validation_page(self):
+        response = self.client.post(
+            "/palette",
+            data={"num_colors": "many"},
+            content_type="multipart/form-data",
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertIn(
+            b"Choose a whole number of colors between 1 and 32.",
+            response.data,
+        )
 
     def test_metadata_batch_duplicate_filenames_keep_images_and_ids_distinct(self):
         payload = {
@@ -199,7 +215,7 @@ class ProcessingApiTests(unittest.TestCase):
 
     def test_invalid_metadata_design_rejected_before_job_creation(self):
         for fields in ({"overlayStyle": []}, {"themeTone": "dark"}, {"showColorStrip": "false"}, {"showGpsCoordinates": None}):
-            with self.subTest(fields=fields), patch('app.job_store.create_job') as create, patch('app.job_queue.submit_metadata_job') as enqueue:
+            with self.subTest(fields=fields), patch.object(self.runtime.job_store, "create_job") as create, patch.object(self.runtime.job_queue, "submit_metadata_job") as enqueue:
                 valid = {"latitude": "0", "longitude": "0"}
                 response = self.client.post("/process-image", data={"image": (io.BytesIO(png_bytes((1, 2, 3))), "sample.png"), "payload": json.dumps(valid | fields)}, content_type="multipart/form-data")
                 self.assertEqual(response.status_code, 400)

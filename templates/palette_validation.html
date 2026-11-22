@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Try palette export again</title>
+  </head>
+  <body>
+    <main>
+      <h1>Try palette export again</h1>
+      <p role="alert">{{ error }}</p>
+      <form action="{{ url_for('palette.palette_form') }}" method="post" enctype="multipart/form-data">
+        <p>
+          <label for="image">Choose an image</label>
+          <input id="image" name="image" type="file" accept="image/*" required>
+        </p>
+        <p>
+          <label for="num-colors">Number of colors (1 to 32)</label>
+          <input id="num-colors" name="num_colors" type="number" min="1" max="32" step="1" value="{{ num_colors }}" required>
+        </p>
+        <button type="submit">Generate palette</button>
+      </form>
+    </main>
+  </body>
+</html>

@@ -8,14 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-# The app performs restart recovery during import. Keep all jobs and uploads
-# from this module in disposable storage instead of the user's working store.
-_test_storage = TemporaryDirectory(prefix="image-toolkit-qr-tests-")
-os.environ["TOOLKIT_JOB_STORE"] = os.path.join(_test_storage.name, "jobs")
-os.environ["TOOLKIT_UPLOAD_ROOT"] = os.path.join(_test_storage.name, "uploads", "jobs")
-os.environ["TOOLKIT_PREVIEW_ROOT"] = os.path.join(_test_storage.name, "preview-sources")
-
-from app import app
+from application import create_app
 from services.qr_code_service import MAX_REFERENCE_BYTES, MAX_REFERENCE_PIXELS
 
 try:
@@ -37,7 +30,19 @@ class FakePalette:
 
 class TestQrCode(unittest.TestCase):
     def setUp(self):
-        self.client = app.test_client()
+        self.storage = TemporaryDirectory(prefix="image-toolkit-qr-tests-")
+        self.app = create_app({
+            "TESTING": True,
+            "TOOLKIT_JOB_STORE": os.path.join(self.storage.name, "jobs"),
+            "TOOLKIT_UPLOAD_ROOT": os.path.join(self.storage.name, "uploads", "jobs"),
+            "TOOLKIT_PREVIEW_ROOT": os.path.join(self.storage.name, "preview-sources"),
+        }, serves_requests=False)
+        self.runtime = self.app.extensions["image_transformer"]
+        self.client = self.app.test_client()
+
+    def tearDown(self):
+        self.runtime.close()
+        self.storage.cleanup()
 
     def png_upload(self, colors=None, filename='reference.png'):
         image = Image.new('RGB', (32, 32), 'white')

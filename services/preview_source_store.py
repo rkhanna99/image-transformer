@@ -197,6 +197,16 @@ class PreviewSourceStore:
         )
         self._sweeper_thread.start()
 
+    def stop_expiry_sweeper(self) -> None:
+        stop_event = self._sweeper_stop
+        thread = self._sweeper_thread
+        if stop_event is not None:
+            stop_event.set()
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        self._sweeper_stop = None
+        self._sweeper_thread = None
+
     def sweep_expired(self) -> int:
         with self._lock:
             before = len(self._sources)

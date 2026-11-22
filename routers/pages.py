@@ -1,0 +1,78 @@
+"""Browser shell, health, and saved-result page routes."""
+
+from pathlib import Path
+
+from flask import Blueprint, current_app, jsonify, redirect, send_from_directory, url_for
+
+
+pages = Blueprint("pages", __name__)
+
+
+@pages.get("/")
+def home():
+    return frontend_shell()
+
+
+@pages.get("/healthz")
+def healthcheck():
+    return jsonify({"status": "ok"})
+
+
+@pages.get("/static/uploads/jobs/<job_id>/<path:filename>")
+def job_asset(job_id: str, filename: str):
+    upload_root = Path(current_app.config["TOOLKIT_UPLOAD_ROOT"])
+    return send_from_directory(str(upload_root / job_id), filename)
+
+
+def frontend_shell():
+    index_path = Path(current_app.root_path) / "static" / "ui" / "index.html"
+    if not index_path.is_file():
+        return "The frontend build is missing. Build the React application and try again.", 503
+    response = send_from_directory(str(index_path.parent), index_path.name)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@pages.get("/metadata")
+def upload_form():
+    return frontend_shell()
+
+
+@pages.get("/border")
+def border_form():
+    return frontend_shell()
+
+
+@pages.get("/palette")
+def palette_page():
+    return frontend_shell()
+
+
+@pages.get("/qr-code")
+def qr_code_form():
+    return frontend_shell()
+
+
+@pages.get("/results")
+def legacy_results_page():
+    return redirect(url_for("pages.home"))
+
+
+@pages.get("/results/<job_id>")
+def results_page(job_id: str):
+    return frontend_shell()
+
+
+def create_test_metrics_blueprint(runtime):
+    """Expose isolated counters only when test metrics are enabled."""
+    metrics = Blueprint("test_metrics", __name__)
+
+    @metrics.get("/__test__/preview-metrics")
+    def preview_test_metrics():
+        return jsonify({
+            "sources": runtime.preview_source_store.metrics,
+            "analysis": runtime.preview_analysis_cache.metrics,
+            "jobs": len(list(runtime.job_store.root.glob("*.json"))),
+        })
+
+    return metrics

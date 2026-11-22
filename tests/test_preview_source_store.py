@@ -11,18 +11,11 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
-import app as app_module
 from Pylette import extract_colors
 
 _test_storage = tempfile.TemporaryDirectory(prefix="image-toolkit-preview-source-tests-")
-os.environ["TOOLKIT_JOB_STORE"] = str(Path(_test_storage.name) / "jobs")
-os.environ["TOOLKIT_UPLOAD_ROOT"] = str(Path(_test_storage.name) / "uploads" / "jobs")
-os.environ["TOOLKIT_PREVIEW_ROOT"] = str(Path(_test_storage.name) / "preview-sources")
-
-from app import (
-    STATIC_UPLOAD_ROOT, app, job_store, preview_analysis_cache, preview_compute_slot,
-    preview_source_store, save_staged_source,
-)
+from application import create_app
+from services import job_artifacts
 from services.preview_source_store import (
     PreviewSourceCapacity,
     PreviewSourceInvalid,
@@ -35,6 +28,26 @@ from processing_scripts.image_transformer import process_prepared_image
 from processing_scripts.metadata_renderers import MetadataRenderOptions
 from services import preview_analysis as preview_analysis_module
 from services.preview_analysis import PreviewAnalysisCache
+
+app = create_app({
+    "TESTING": True,
+    "PROPAGATE_EXCEPTIONS": False,
+    "TOOLKIT_JOB_STORE": str(Path(_test_storage.name) / "jobs"),
+    "TOOLKIT_UPLOAD_ROOT": str(Path(_test_storage.name) / "uploads" / "jobs"),
+    "TOOLKIT_PREVIEW_ROOT": str(Path(_test_storage.name) / "preview-sources"),
+}, serves_requests=False)
+app_module = app.extensions["image_transformer"]
+STATIC_UPLOAD_ROOT = app_module.upload_root
+job_store = app_module.job_store
+preview_analysis_cache = app_module.preview_analysis_cache
+preview_compute_slot = app_module.preview_compute_slot
+preview_source_store = app_module.preview_source_store
+save_staged_source = job_artifacts.save_staged_source
+
+
+def tearDownModule():
+    app_module.close()
+    _test_storage.cleanup()
 
 
 def oriented_jpeg_bytes():
@@ -302,13 +315,13 @@ class PreviewSourceStoreTests(unittest.TestCase):
 class PreviewSourceApiTests(unittest.TestCase):
     def setUp(self):
         self.client = app.test_client()
-        app_module._cached_location_lookup.cache_clear()
+        app_module.location_service.lookup.cache_clear()
 
     def tearDown(self):
-        app_module._cached_location_lookup.cache_clear()
+        app_module.location_service.lookup.cache_clear()
 
     def test_committed_address_lookup_normalizes_and_caches_success(self):
-        with patch("app.get_coordinates_from_address", return_value=(46.5, 7.7)) as geocode:
+        with patch.object(app_module.location_service, "geocoder", return_value=(46.5, 7.7)) as geocode:
             first = self.client.post("/api/location/resolve", json={"address": "  Oeschinensee   Switzerland "})
             second = self.client.post("/api/location/resolve", json={"address": "oeschinensee switzerland"})
         self.assertEqual(first.status_code, 200, first.get_json())
@@ -318,7 +331,7 @@ class PreviewSourceApiTests(unittest.TestCase):
         geocode.assert_called_once_with("oeschinensee switzerland")
 
     def test_failed_address_lookup_is_reported_and_not_cached(self):
-        with patch("app.get_coordinates_from_address", side_effect=[ValueError("Place was not found."), (0.0, -0.0)]) as geocode:
+        with patch.object(app_module.location_service, "geocoder", side_effect=[ValueError("Place was not found."), (0.0, -0.0)]) as geocode:
             failed = self.client.post("/api/location/resolve", json={"address": "Somewhere"})
             succeeded = self.client.post("/api/location/resolve", json={"address": "Somewhere"})
         self.assertEqual(failed.status_code, 400)
@@ -430,7 +443,7 @@ class PreviewSourceApiTests(unittest.TestCase):
         with self.client.session_transaction() as flask_session:
             workspace_id = flask_session["preview_workspace_id"]
 
-        from services.job_queue import process_metadata_images as render_job
+        from services.job_workers import process_metadata_images as render_job
 
         def pause_then_render(job_id, upload_folder, items):
             worker_started.set()
@@ -439,7 +452,7 @@ class PreviewSourceApiTests(unittest.TestCase):
             return render_job(job_id, upload_folder, items)
 
         try:
-            with patch("services.job_queue.process_metadata_images", side_effect=pause_then_render):
+            with patch("services.job_workers.process_metadata_images", side_effect=pause_then_render):
                 response = self.client.post(
                     "/process-image",
                     data={
@@ -495,7 +508,7 @@ class PreviewSourceApiTests(unittest.TestCase):
             {"sourceId": source_id, "clientImageId": "staged", "latitude": "0", "longitude": "0", "overlayStyle": "film"},
             {"fileIndex": 0, "clientImageId": "new-upload", "latitude": "0", "longitude": "0", "overlayStyle": "overlay"},
         ]}
-        with patch("app.save_staged_source", wraps=save_staged_source) as staged_copy:
+        with patch("services.job_artifacts.save_staged_source", wraps=save_staged_source) as staged_copy:
             response = self.client.post(
                 "/process-images",
                 data={
@@ -537,8 +550,8 @@ class PreviewSourceApiTests(unittest.TestCase):
             {"sourceId": source["source_id"], "clientImageId": "staged", "latitude": "0", "longitude": "0"},
         ]}
         with patch.object(job_store, "create_job", side_effect=record_create), \
-             patch("app.save_staged_source", side_effect=OSError("simulated second-item transfer failure")), \
-             patch("app.job_queue.submit_metadata_job") as enqueue:
+             patch("services.job_artifacts.save_staged_source", side_effect=OSError("simulated second-item transfer failure")), \
+             patch.object(app_module.job_queue, "submit_metadata_job") as enqueue:
             response = self.client.post(
                 "/process-images",
                 data={

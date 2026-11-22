@@ -1,0 +1,179 @@
+"""Flask application factory and local development server."""
+
+import logging
+import os
+from pathlib import Path
+import secrets
+
+from flask import Flask
+from livereload import Server
+
+from routers.jobs import create_jobs_blueprint
+from routers.location import create_location_blueprint
+from routers.pages import create_test_metrics_blueprint, pages
+from routers.palette import create_palette_blueprint
+from routers.previews import create_previews_blueprint
+from routers.qr import create_qr_blueprint
+from runtime import RuntimeSettings, create_runtime
+from services.job_uploads import upload_root
+from services.preview_source_store import DEFAULT_MAX_SOURCE_BYTES
+
+
+logger = logging.getLogger("image_transformer.app")
+PROJECT_ROOT = Path(__file__).resolve().parent
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+
+
+def create_app(config: dict | None = None, *, serves_requests: bool | None = None) -> Flask:
+    overrides = config or {}
+    project_root = Path(overrides.get("PROJECT_ROOT", PROJECT_ROOT)).resolve()
+    configured_upload_root = overrides.get("TOOLKIT_UPLOAD_ROOT", upload_root())
+    upload_directory = Path(configured_upload_root).resolve()
+    job_store_directory = Path(
+        overrides.get(
+            "TOOLKIT_JOB_STORE",
+            os.getenv("TOOLKIT_JOB_STORE", str(project_root / "data" / "jobs")),
+        )
+    ).resolve()
+    preview_source_directory = Path(
+        overrides.get(
+            "TOOLKIT_PREVIEW_ROOT",
+            os.getenv(
+                "TOOLKIT_PREVIEW_ROOT",
+                str(Path(os.getenv("TMPDIR", "/tmp")) / "image-transformer-preview-sources"),
+            ),
+        )
+    ).resolve()
+
+    app = Flask(
+        "image_transformer",
+        static_folder=str(project_root / "static"),
+        template_folder=str(project_root / "templates"),
+        root_path=str(project_root),
+    )
+    app.config.update(
+        SECRET_KEY=overrides.get("SECRET_KEY", os.getenv("SECRET_KEY") or secrets.token_hex(32)),
+        PROJECT_ROOT=str(project_root),
+        TOOLKIT_UPLOAD_ROOT=str(upload_directory),
+        TOOLKIT_JOB_STORE=str(job_store_directory),
+        TOOLKIT_PREVIEW_ROOT=str(preview_source_directory),
+        TOOLKIT_PREVIEW_TTL_SECONDS=int(
+            overrides.get("TOOLKIT_PREVIEW_TTL_SECONDS", os.getenv("TOOLKIT_PREVIEW_TTL_SECONDS", 30 * 60))
+        ),
+        TOOLKIT_PREVIEW_MAX_SOURCE_BYTES=int(
+            overrides.get(
+                "TOOLKIT_PREVIEW_MAX_SOURCE_BYTES",
+                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCE_BYTES", DEFAULT_MAX_SOURCE_BYTES),
+            )
+        ),
+        TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS=int(
+            overrides.get(
+                "TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS",
+                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS", 100_000_000),
+            )
+        ),
+        TOOLKIT_PREVIEW_MAX_TOTAL_BYTES=int(
+            overrides.get(
+                "TOOLKIT_PREVIEW_MAX_TOTAL_BYTES",
+                os.getenv("TOOLKIT_PREVIEW_MAX_TOTAL_BYTES", 1024 * 1024 * 1024),
+            )
+        ),
+        TOOLKIT_PREVIEW_MAX_SOURCES=int(
+            overrides.get(
+                "TOOLKIT_PREVIEW_MAX_SOURCES",
+                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCES", 20),
+            )
+        ),
+        TOOLKIT_PREVIEW_DISPLAY_MAX_EDGE=int(
+            overrides.get(
+                "TOOLKIT_PREVIEW_DISPLAY_MAX_EDGE",
+                os.getenv("TOOLKIT_PREVIEW_DISPLAY_MAX_EDGE", 1200),
+            )
+        ),
+        TOOLKIT_JOB_WORKERS=overrides.get(
+            "TOOLKIT_JOB_WORKERS",
+            os.getenv("TOOLKIT_JOB_WORKERS"),
+        ),
+        TOOLKIT_TEST_METRICS=overrides.get(
+            "TOOLKIT_TEST_METRICS",
+            os.getenv("TOOLKIT_TEST_METRICS", "0"),
+        ),
+        DEV=overrides.get("DEV", os.getenv("DEV", "0")),
+        FLASK_ENV=overrides.get("FLASK_ENV", os.getenv("FLASK_ENV", "")),
+        FLASK_DEBUG=overrides.get("FLASK_DEBUG", os.getenv("FLASK_DEBUG", "true")),
+        TOOLKIT_RELOAD=overrides.get("TOOLKIT_RELOAD", os.getenv("TOOLKIT_RELOAD", "0")),
+        SEND_FILE_MAX_AGE_DEFAULT=3600,
+    )
+    app.config.update(overrides)
+    app.secret_key = app.config["SECRET_KEY"]
+
+    worker_count = app.config["TOOLKIT_JOB_WORKERS"]
+    settings = RuntimeSettings(
+        project_root=project_root,
+        upload_root=upload_directory,
+        job_store_root=job_store_directory,
+        preview_source_root=preview_source_directory,
+        preview_ttl_seconds=app.config["TOOLKIT_PREVIEW_TTL_SECONDS"],
+        preview_max_source_bytes=app.config["TOOLKIT_PREVIEW_MAX_SOURCE_BYTES"],
+        preview_max_source_pixels=app.config["TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS"],
+        preview_max_total_bytes=app.config["TOOLKIT_PREVIEW_MAX_TOTAL_BYTES"],
+        preview_max_sources=app.config["TOOLKIT_PREVIEW_MAX_SOURCES"],
+        preview_display_max_edge=app.config["TOOLKIT_PREVIEW_DISPLAY_MAX_EDGE"],
+        job_workers=int(worker_count) if worker_count else None,
+    )
+    if serves_requests is None:
+        serves_requests = not app.config["TESTING"]
+    runtime = create_runtime(settings, serves_requests=serves_requests)
+    app.extensions["image_transformer"] = runtime
+
+    app.register_blueprint(pages)
+    app.register_blueprint(create_jobs_blueprint(runtime))
+    app.register_blueprint(create_location_blueprint(runtime))
+    app.register_blueprint(create_previews_blueprint(runtime))
+    app.register_blueprint(create_palette_blueprint(runtime))
+    app.register_blueprint(create_qr_blueprint(runtime))
+
+    if str(app.config["TOOLKIT_TEST_METRICS"]).lower() in {"1", "true"}:
+        app.register_blueprint(create_test_metrics_blueprint(runtime))
+
+    return app
+
+
+def run_server(app: Flask) -> None:
+    app.config["TEMPLATES_AUTO_RELOAD"] = True
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
+    host = os.getenv("HOST", "0.0.0.0")
+    port = int(os.getenv("PORT", 5000))
+    dev_mode = os.getenv("DEV", os.getenv("FLASK_ENV", "")).lower() in {
+        "1",
+        "true",
+        "dev",
+        "development",
+    }
+    python_reload = not dev_mode and os.getenv("TOOLKIT_RELOAD", "0").lower() in {
+        "1",
+        "true",
+    }
+    if dev_mode:
+        logger.info("Starting development server with live reload enabled")
+        server = Server(app.wsgi_app)
+        server.watch("templates/palette_validation.html")
+        server.serve(
+            host=host,
+            debug=os.getenv("FLASK_DEBUG", "true").lower() in {"1", "true"},
+            port=port,
+        )
+    else:
+        logger.info(
+            "Starting Flask server with Python reload %s",
+            "enabled" if python_reload else "disabled",
+        )
+        app.run(
+            host=host,
+            port=port,
+            use_reloader=python_reload,
+            reloader_type="stat",
+        )

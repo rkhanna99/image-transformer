@@ -1,7 +1,7 @@
 import unittest
 import json
 
-from services.request_payloads import parse_batch_metadata_payload, parse_border_payload, parse_single_metadata_payload
+from models.commands import parse_batch_metadata_payload, parse_border_payload, parse_single_metadata_payload
 
 
 class RequestPayloadTests(unittest.TestCase):

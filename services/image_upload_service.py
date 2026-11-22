@@ -50,7 +50,7 @@ Core logic to handle the processing of a singluar image with a requested metadat
 
 Parameters:
 - file: The uploaded image file object (werkzeug.datastructures.FileStorage)
-- form: The form data containing overlay parameters (flask.request.form)
+- form: A mapping containing overlay parameters from the request.
 - upload_folder: The directory path where uploaded and processed images are stored (str)
 
 Returns:

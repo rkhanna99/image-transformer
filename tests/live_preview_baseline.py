@@ -195,9 +195,17 @@ def _measure_worker(fixture_path: Path, spec: dict[str, Any], case_root: Path, r
         disk_peak = max(disk_peak, _directory_bytes(case_root))
 
     with patch.object(Image.Image, "load", new=count_full_size_load), \
-         patch.object(toolkit_app, "process_prepared_image", wraps=toolkit_app.process_prepared_image) as preview_render, \
+         patch.object(
+             toolkit_app.runtime.preview_service,
+             "renderer",
+             wraps=toolkit_app.runtime.preview_service.renderer,
+         ) as preview_render, \
          patch.object(upload_service, "process_prepared_image", wraps=upload_service.process_prepared_image) as export_render, \
-         patch.object(toolkit_app.job_store, "create_job", wraps=toolkit_app.job_store.create_job) as create_job, \
+         patch.object(
+             toolkit_app.runtime.job_store,
+             "create_job",
+             wraps=toolkit_app.runtime.job_store.create_job,
+         ) as create_job, \
          redirect_stdout(event_output):
         client = toolkit_app.app.test_client()
 
@@ -265,7 +273,7 @@ def _measure_worker(fixture_path: Path, spec: dict[str, Any], case_root: Path, r
         if palette7_response.status_code != 200:
             raise RuntimeError(f"seven-color palette preview failed: {palette7_response.status_code} {palette7_response.get_data(as_text=True)}")
         palette7 = palette7_response.get_json()["palette"]
-        fits_before_qr = toolkit_app.preview_analysis_cache.metrics["palette_fits"]
+        fits_before_qr = toolkit_app.runtime.preview_analysis_cache.metrics["palette_fits"]
         update_disk_peak()
 
         qr_response = measure(
@@ -286,7 +294,7 @@ def _measure_worker(fixture_path: Path, spec: dict[str, Any], case_root: Path, r
         if qr_response.status_code != qr_expected_status:
             raise RuntimeError(f"staged-reference QR returned {qr_response.status_code}, expected {qr_expected_status}: {qr_response.get_data(as_text=True)}")
         qr_data = qr_response.get_json() if qr_response.status_code == 200 else None
-        fits_after_qr = toolkit_app.preview_analysis_cache.metrics["palette_fits"]
+        fits_after_qr = toolkit_app.runtime.preview_analysis_cache.metrics["palette_fits"]
         qr_png = base64.b64decode(qr_data["image_data_url"].split(",", 1)[1]) if qr_data else b""
         if qr_png:
             (output_root / "qr-reference.png").write_bytes(qr_png)
@@ -400,7 +408,7 @@ def _measure_worker(fixture_path: Path, spec: dict[str, Any], case_root: Path, r
                 (min(churn_finished_at, job_finished) - max(churn_started_at, job_start)) * 1000,
             )
             preview_churn = churn_result
-        fits_after_generate = toolkit_app.preview_analysis_cache.metrics["palette_fits"]
+        fits_after_generate = toolkit_app.runtime.preview_analysis_cache.metrics["palette_fits"]
         output_info = job["outputs"][0]
         output_path = Path(output_info["output_path"])
         output_bytes = output_path.read_bytes()
@@ -415,8 +423,8 @@ def _measure_worker(fixture_path: Path, spec: dict[str, Any], case_root: Path, r
         download_data = download_response.data
 
         counters = {
-            **toolkit_app.preview_source_store.metrics,
-            **toolkit_app.preview_analysis_cache.metrics,
+            **toolkit_app.runtime.preview_source_store.metrics,
+            **toolkit_app.runtime.preview_analysis_cache.metrics,
             "full_resolution_source_load_calls": full_size_load_calls,
             "metadata_preview_render_calls": preview_render.call_count,
             "metadata_export_render_calls": export_render.call_count,

@@ -47,7 +47,7 @@ async function until(check, label) {
         const origin = process.env.TOOLKIT_BASE_URL || `http://127.0.0.1:${port}`;
         if (!process.env.TOOLKIT_BASE_URL) {
             const server = spawn(process.env.PYTHON || 'python3', ['-c',
-                "import socket; socket.getfqdn = lambda host=None: host or 'localhost'; from unittest.mock import patch; from services.job_queue import JobStore; patch.object(JobStore, 'mark_incomplete_jobs_failed').start(); import runpy; runpy.run_path('app.py', run_name='__main__')",
+                "import socket; socket.getfqdn = lambda host=None: host or 'localhost'; from unittest.mock import patch; from services.job_store import JobStore; patch.object(JobStore, 'mark_incomplete_jobs_failed').start(); import runpy; runpy.run_path('app.py', run_name='__main__')",
             ], {
                 cwd: projectRoot, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
                 env: { ...process.env, DEV: '0', HOST: '127.0.0.1', PORT: String(port), PYTHONDONTWRITEBYTECODE: '1', TOOLKIT_TEST_METRICS: '1', TOOLKIT_JOB_STORE: path.join(temporaryRoot, 'jobs'), TOOLKIT_UPLOAD_ROOT: path.join(temporaryRoot, 'uploads', 'jobs'), TOOLKIT_PREVIEW_ROOT: path.join(temporaryRoot, 'preview-sources') },

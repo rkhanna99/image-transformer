@@ -1,6 +1,6 @@
-export type ToolId = 'home' | 'metadata' | 'border' | 'palette' | 'qrcode';
+export type ToolId = "home" | "metadata" | "border" | "palette" | "qrcode";
 
-export type AspectRatioOption = 'DEFAULT' | '1:1' | '4:5' | '3:2' | '16:9' | '2:3';
+export type AspectRatioOption = "DEFAULT" | "1:1" | "4:5" | "3:2" | "16:9" | "2:3";
 
 export interface RGBColor {
   r: number;
@@ -16,78 +16,13 @@ export interface ExtractedColor {
   name: string;
 }
 
-export type MetadataStyle = 'original' | 'card' | 'overlay' | 'film';
+export type MetadataStyle = "original" | "card" | "overlay" | "film";
 
 export interface MetadataRenderOptions {
   overlayStyle: MetadataStyle;
-  themeTone: 'linen-light' | 'slate-dark';
+  themeTone: "linen-light" | "slate-dark";
   showGpsCoordinates: boolean;
   showColorStrip: boolean;
-}
-
-export interface ImageMetadataFields {
-  photoName: string;
-  address: string;
-  latitude: string;
-  longitude: string;
-  aspectRatio: AspectRatioOption;
-  cameraModel: string;
-  lens: string;
-  focalLength: string;
-  aperture: string;
-  shutterSpeed: string;
-  iso: string;
-  captureDate: string;
-  overlayStyle: MetadataStyle;
-  showColorStrip: boolean;
-  showGpsCoordinates: boolean;
-  themeTone: 'linen-light' | 'slate-dark';
-}
-
-export interface BorderConfig {
-  thicknessPercent: number;
-  aspectRatio: AspectRatioOption;
-  borderColor: string;
-  borderPreset: 'pure-white' | 'warm-linen' | 'alabaster' | 'deep-slate' | 'auto-tint';
-  innerKeyline: boolean;
-  dropShadow: boolean;
-  cornerRadius: number;
-  applyToAll: boolean;
-}
-
-export interface PaletteConfig {
-  kColors: number;
-  sortBy: 'dominance' | 'luminance' | 'hue';
-  exportLayout: 'tiled-grid' | 'photo-composite' | 'specimen-deck';
-  showHexLabels: boolean;
-  showPercentages: boolean;
-  tileGap: number;
-}
-
-export interface QRConfig {
-  url: string;
-  useReferenceImage: boolean;
-  foregroundColor: string;
-  eyeColor: string;
-  backgroundColor: string;
-  moduleStyle: 'square' | 'rounded' | 'dots';
-  quietZone: number;
-  errorCorrection: 'L' | 'M' | 'Q' | 'H';
-  includeCaption: boolean;
-  captionText: string;
-  includePaletteFooter: boolean;
-}
-
-export interface StudioImage {
-  id: string;
-  name: string;
-  src: string;
-  width: number;
-  height: number;
-  fileSizeLabel: string;
-  isSample?: boolean;
-  metadata: ImageMetadataFields;
-  extractedPalette?: ExtractedColor[];
 }
 
 /** Source files remain browser-owned until a user explicitly starts processing. */
@@ -135,7 +70,7 @@ export interface PalettePreviewResponse {
   palette: PaletteSwatch[];
 }
 
-export type JobStatus = 'queued' | 'running' | 'succeeded' | 'failed';
+export type JobStatus = "queued" | "running" | "succeeded" | "failed";
 
 export interface JobOutput {
   input_filename: string;
@@ -154,7 +89,7 @@ export interface PaletteSwatch {
 
 export interface ProcessingJob {
   id: string;
-  type: 'metadata' | 'border' | 'palette';
+  type: "metadata" | "border" | "palette";
   source: string;
   status: JobStatus;
   total_items: number;
