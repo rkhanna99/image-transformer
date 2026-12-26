@@ -252,7 +252,7 @@ def render_card(context, options):
     right_width = (photo.width - 24 * scale) * .55
     _text(draw, meta["title"], left, top + 20 * scale, left_width, 28, primary, scale, weight="Bold")
     _text(draw, meta["location"], left, top + 54 * scale, left_width, 19, secondary, scale, weight="Medium")
-    gps = f"GPS · {meta['gps']} ({meta['decimal']})" if meta["gps"] else ""
+    gps = f"GPS · {meta['gps']}" if meta["gps"] else ""
     _text(draw, gps, left, top + 84 * scale, left_width, 15, muted, scale, "mono", "Medium")
     _text(draw, meta["camera"], right, top + 18 * scale, right_width, 21, primary, scale, weight="SemiBold", right=True)
     _text(draw, meta["card_specs"], right, top + 48 * scale, right_width, 16, secondary, scale, "mono", "Medium", True)
