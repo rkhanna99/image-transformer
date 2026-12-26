@@ -419,7 +419,7 @@ class PreviewSourceApiTests(unittest.TestCase):
         self.assertEqual(job["outputs"][0]["metadata_options"]["overlayStyle"], "card")
         self.assertEqual(job["outputs"][0]["photo_title"], "Staged")
         self.assertEqual(preview_analysis_cache.metrics["palette_fits"], fits_after_preview, "Generate reuses the palette fit from the live preview.")
-        self.assertTrue(Path(job["outputs"][0]["output_path"]).is_file())
+        self.assertNotIn("output_path", job["outputs"][0])
         download = self.client.get(f"/download/{job['id']}/{job['outputs'][0]['output_filename']}")
         try:
             self.assertEqual(download.status_code, 200)
@@ -524,9 +524,14 @@ class PreviewSourceApiTests(unittest.TestCase):
         self.assertEqual([output["client_image_id"] for output in job["outputs"]], ["staged", "new-upload"])
         self.assertEqual([output["metadata_options"]["overlayStyle"] for output in job["outputs"]], ["film", "overlay"])
         pixels = []
-        for output in job["outputs"]:
-            with Image.open(output["output_path"]) as image:
-                pixels.append(image.convert("RGB").getpixel((image.width // 2, image.height // 2)))
+        for output, image_url in zip(job["outputs"], job["image_urls"]):
+            image_response = self.client.get(image_url)
+            try:
+                self.assertEqual(image_response.status_code, 200)
+                with Image.open(io.BytesIO(image_response.data)) as image:
+                    pixels.append(image.convert("RGB").getpixel((image.width // 2, image.height // 2)))
+            finally:
+                image_response.close()
         self.assertGreater(pixels[0][0], pixels[0][2])
         self.assertGreater(pixels[1][2], pixels[1][0])
 

@@ -118,7 +118,7 @@ Frequency is a fraction of sampled visible pixels. Displayed percentages multipl
 
 Metadata and border submission return HTTP 202 with a `ProcessingJob` whose identifier is `id` (some older docs call it `job_id`). A fast job may already be terminal in that first response. Keep the returned `status_url` and poll every 1.5 seconds while queued/running; one shared polling promise is kept per job ID. Poll failures keep the ID and expose a Retry status action rather than resubmitting image processing. Terminal failure is not retried automatically.
 
-The frontend reads `preview_urls`, `image_urls`, `download_filenames`, `results_page_url`, and `status_url`; output filesystem paths are never browser URLs. Each output may include `client_image_id`. Individual attachments are served by `/download/<job_id>/<filename>` and a job's ZIP by `/download-all/<job_id>`; ZIPs must stay scoped to one job.
+The frontend reads `preview_urls`, `image_urls`, `download_filenames`, `results_page_url`, and `status_url`; output filesystem paths are never browser URLs. Public outputs expose the logical input/output filenames, optional `client_image_id`, `metadata_options`, and intentional `photo_title`; internal output and preview paths are omitted. `metadata_options` includes only its four documented settings. Individual attachments are served by `/download/<job_id>/<filename>` and a job's ZIP by `/download-all/<job_id>`; ZIPs must stay scoped to one job.
 
 Metadata outputs additionally persist `metadata_options` with the four normalized design settings from the submitted snapshot. Generated and saved-result style labels use this output metadata, rather than current drafts. Historical outputs may omit it and display Original. Saved results still do not restore browser-owned files or editable drafts.
 
@@ -126,7 +126,7 @@ Metadata outputs additionally persist `metadata_options` with the four normalize
 
 The development server and Gunicorn master remove generated job directories on normal shutdown. Once a completed job's files have been removed, the status, individual download, and ZIP endpoints return HTTP 410. The saved-result page displays the server's explanation. Job metadata records live separately under `TOOLKIT_JOB_STORE`.
 
-The job store writes through a lock-protected atomic replacement and guards the queued-to-running transition so a polling refresh cannot overwrite a terminal state. Failures expose readable messages while full tracebacks stay in logs. Upload paths use unique per-job names even when original filenames collide; original filenames remain display metadata.
+The job store writes through a lock-protected atomic replacement and guards the queued-to-running transition so a polling refresh cannot overwrite a terminal state. Expected failures retain safe actionable messages, while unknown failures use a stable fallback. Diagnostics record event codes and exception classes without exception text or tracebacks. The presenter projects an allowlist on every read, so old records remain unchanged on disk while historical private paths, unknown fields, and unsafe error text stay out of responses. This read-time projection does not remove earlier log entries. Upload paths use unique per-job names even when original filenames collide; original filenames remain display metadata.
 
 ## Processing safeguards and deployment
 

@@ -98,8 +98,17 @@ def create_previews_blueprint(runtime):
         except PreviewSourceCapacity as exc:
             return _busy_response(str(exc))
         except (OSError, UnidentifiedImageError) as exc:
-            logger.warning("Could not render preview source id=%s: %s", source_id, exc)
+            logger.warning(
+                "Preview display failed event=preview_display_failed error_class=%s",
+                type(exc).__name__,
+            )
             return jsonify({"error": "Unable to decode this image for preview."}), 400
+        except Exception as exc:
+            logger.error(
+                "Preview display failed event=preview_display_failed error_class=%s",
+                type(exc).__name__,
+            )
+            return jsonify({"error": "Unable to render this image preview."}), 500
 
     @previews.delete("/api/preview-sources/<source_id>")
     def release_preview_source(source_id: str):
@@ -188,8 +197,17 @@ def create_previews_blueprint(runtime):
         except PreviewBusy as exc:
             return _busy_response(str(exc))
         except (OSError, UnidentifiedImageError, ValueError) as exc:
-            logger.warning("Metadata preview failed for source id=%s: %s", source_id, exc)
+            logger.warning(
+                "Metadata preview failed event=metadata_preview_failed error_class=%s",
+                type(exc).__name__,
+            )
             return jsonify({"error": "Unable to render this metadata preview."}), 400
+        except Exception as exc:
+            logger.error(
+                "Metadata preview failed event=metadata_preview_failed error_class=%s",
+                type(exc).__name__,
+            )
+            return jsonify({"error": "Unable to render this metadata preview."}), 500
 
     @previews.post("/api/previews/palette")
     def palette_preview():

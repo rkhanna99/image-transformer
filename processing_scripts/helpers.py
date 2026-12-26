@@ -172,21 +172,17 @@ def change_timezone(coordinates: tuple[float, float],  metadata: dict[str, Any])
     tf = _timezone_finder()
     timezone_str = tf.timezone_at(lat=coordinates[0], lng=coordinates[1])
     if not timezone_str:
-        print("Could not determine the timezone for the given coordinates")
         return metadata['DateTimeOriginal']
     
     # Adjust the timezone
     local_timezone = pytz.timezone(timezone_str)
     local_datetime = original_datetime_est.astimezone(local_timezone)
     formatted_local_datetime = local_datetime.strftime("%m/%d/%Y %H:%M:%S")
-    print(f"Adjusted DateTime: {formatted_local_datetime}")
-
     return formatted_local_datetime
 
 # Helper function to dynamically determine the font size given an image
 def calculate_font_size(image, scale_factor):
     font_size = int(min(image.size) * scale_factor)
-    print(font_size)
     return font_size
 
 # Helper function that will make adjustments to the font size if we detect any overlapping text (Compare by line)
@@ -211,9 +207,7 @@ def adjust_line_font(
     try:
         font = ImageFont.truetype(font_path, initial_font_size)
         custom_font_loaded = True
-        print("Successfully loaded desired font for adjustment")
     except IOError:
-        print("Failed to load desired font, using default font")
         font = ImageFont.load_default()
         custom_font_loaded = False
     
@@ -224,7 +218,6 @@ def adjust_line_font(
 
         if left_end_x + gap < right_start_x:
             # No overlap, return the current font size
-            print(f"No overlap detected with font size: {initial_font_size}")
             new_font_size = max(1, int(getattr(font, "size", initial_font_size) or initial_font_size))
             break
 
@@ -242,7 +235,6 @@ def adjust_line_font(
                 custom_font_loaded = False
         else:
             # If we reach the minimum font size, break the loop
-            print(f"Reached minimum font size: {min_font_size}")
             new_font_size = min_font_size
             break
 
@@ -297,11 +289,9 @@ def generate_metadata_image(
         font_root = os.path.join(os.path.dirname(__file__), "..", "fonts")
         font_bold = ImageFont.truetype(os.path.join(font_root, "timesbd.ttf"), max(1, larger_font_size))
         font_regular = ImageFont.truetype(os.path.join(font_root, "times.ttf"), max(1, smaller_font_size))
-        print("Successfully loaded desired font")
     except (OSError, ValueError):
         font_bold = ImageFont.load_default()
         font_regular = ImageFont.load_default()
-        print("Loaded default font")
 
     camera_parts = [str(metadata[key]).strip() for key in ("Make", "Model") if metadata.get(key)]
     camera = " ".join(camera_parts)
@@ -324,11 +314,6 @@ def generate_metadata_image(
     second_line_left = " ".join(lens_parts) if lens_parts else camera
     second_line_right = str(metadata.get("DateTimeOriginal") or "")
 
-    print("first_line_left: ", first_line_left)
-    print("first_line_right: ", first_line_right)
-    print("second_line_left: ", second_line_left)
-    print("second_line_right: ", second_line_right)
-
     # Check if we need to adjust the font size based on the text length of the first line
     first_line_left = first_line_left or "Photo metadata"
     font_path = os.path.join(os.path.dirname(__file__), "..", "fonts", "timesbd.ttf")
@@ -341,7 +326,6 @@ def generate_metadata_image(
         min_font_size,
     )
     if adjusted_font_size != larger_font_size:
-        print(f"Adjusted font size from {larger_font_size} to {adjusted_font_size} with scale factor {scale_factor}")
         # Recalculate the font sizes based on the new adjusted font size
         larger_font_size = adjusted_font_size
         smaller_font_size = int(smaller_font_size * scale_factor)
@@ -399,7 +383,6 @@ def get_aspect_ratio(img: Image) -> tuple[int, int]:
     # Divide width and height to get the simplified ratio
     aspect_ratio = (width // ratio_gcd, height // ratio_gcd)
 
-    print(f"Aspect ratio: {aspect_ratio}")
     return aspect_ratio
 
 # Helper method to calculate the padding(border), assume that the target padding is for the longer side
@@ -480,7 +463,6 @@ def get_proportions(image_width: int, image_height: int, reference_value: int) -
 
     border_size = int(reference_border_size * proportion)
 
-    print(border_size)
     return border_size
 
 
@@ -494,10 +476,8 @@ def save_palette() -> bool:
               `False` if the file already exists.
     """
     if os.path.isfile("./color_palette.jpg"):
-        print("The file exists don't need to save")
         return False
     else:
-        print("The file doesn't exist so we can save")
         return True
     
 # Helper function get image dimensions
@@ -559,7 +539,6 @@ def local_display(self, w: float = 50.0, h: float = 50.0, save_to_file: bool = F
 
     # Display the Palette only if it doesn't exist
     # if save_palette() == True:
-    #     print("Showing palette since it is newly generated")
     #     img.show()
 
     if save_to_file:
@@ -585,11 +564,8 @@ def save_image(image_to_save: Image, original_image_path: str, destination_folde
     """
     base_name = os.path.basename(original_image_path).split(".")[0] + "_IT"
     new_file_name = base_name + ".jpg"
-    print(new_file_name)
 
     new_path = os.path.join(destination_folder, new_file_name)
-
-    print(new_path)
 
     # Check if the file exists already, if it does then we give the user the option to save it again
     if os.path.exists(new_path):
@@ -603,17 +579,14 @@ def save_image(image_to_save: Image, original_image_path: str, destination_folde
                 new_path = os.path.join(destination_folder, new_file_name)
                 counter += 1
             # Save the image utilizing the counter
-            print(f"Saving the image as {new_file_name}")
             image_to_save.save(new_path, quality=100, optimize=True, progressive=True)
         # Replace the current version
         elif user_input == "r":
-            print(f"Replacing the existing image at {new_file_name}")
             image_to_save.save(new_path, quality=100, optimize=True, progressive=True)
         # Don't save the file
         else:
-            print("Not saving the image as it already exists")
+            return
     else:
-        print("Saving the image since it doesn't exist")
         image_to_save.save(new_path, quality=100, optimize=True, progressive=True)
 
 
@@ -707,7 +680,10 @@ def get_coordinates_from_address(address: str) -> tuple[float, float]:
         loc = Nominatim(user_agent="image_transformer", timeout=10)
         location = loc.geocode(address.strip())
     except (GeocoderTimedOut, GeocoderServiceError, OSError) as exc:
-        logging.getLogger("image_transformer.geocoding").exception("Geocoding failed")
+        logging.getLogger("image_transformer.geocoding").warning(
+            "Geocoding failed event=location_lookup_failed error_class=%s",
+            type(exc).__name__,
+        )
         raise ValueError("Could not look up this address. Check your connection and try again.") from exc
     if location:
         return (location.latitude, location.longitude)
@@ -810,12 +786,13 @@ def cleanup_directory(directory: str):
                 # Check if it's a file or directory and remove accordingly
                 if os.path.isfile(file_path):
                     os.remove(file_path)
-                    print(f"Removed file: {file_path}")
                 elif os.path.isdir(file_path):
                     shutil.rmtree(file_path)
-                    print(f"Removed directory: {file_path}")
-            except Exception as e:
-                print(f"Error removing {file_path}: {e}")
+            except Exception as exc:
+                logging.getLogger("image_transformer.cleanup").warning(
+                    "Directory cleanup failed event=directory_cleanup_failed error_class=%s",
+                    type(exc).__name__,
+                )
 
 
 # ----------------------------------------------- Basic Border Helper Functions ----------------------------------------------------------

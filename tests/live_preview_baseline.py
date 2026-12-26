@@ -410,7 +410,11 @@ def _measure_worker(fixture_path: Path, spec: dict[str, Any], case_root: Path, r
             preview_churn = churn_result
         fits_after_generate = toolkit_app.runtime.preview_analysis_cache.metrics["palette_fits"]
         output_info = job["outputs"][0]
-        output_path = Path(output_info["output_path"])
+        output_path = (
+            toolkit_app.runtime.upload_root
+            / job_id
+            / output_info["output_filename"]
+        )
         output_bytes = output_path.read_bytes()
         with Image.open(output_path) as final_image:
             final_size = final_image.size
