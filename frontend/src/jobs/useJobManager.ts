@@ -8,7 +8,10 @@ export type JobArtifact = {
   fingerprint: string;
   imageId?: string;
   tool?: ToolId;
+  batch?: readonly JobSnapshotMember[];
 };
+
+export type JobSnapshotMember = Readonly<{ id: string; key: string }>;
 
 interface UseJobManagerOptions {
   sourcesRef: { current: WorkspaceImage[] };
@@ -39,7 +42,7 @@ export function useJobManager({ sourcesRef, mountedRef, tool, pathname }: UseJob
   );
   const pollControllers = useRef(new Map<string, AbortController>());
   const pendingJobs = useRef(
-    new Map<string, { tool: ToolId; entries: Array<{ id: string; key: string }> }>(),
+    new Map<string, { tool: ToolId; entries: readonly JobSnapshotMember[] }>(),
   );
 
   const updateArtifact = useCallback((targetTool: ToolId, id: string, artifact: JobArtifact) => {
@@ -96,16 +99,20 @@ export function useJobManager({ sourcesRef, mountedRef, tool, pathname }: UseJob
     targetTool: ToolId,
     entries: Array<{ id: string; key: string }>,
   ) => {
+    const batch = Object.freeze(
+      entries.map(({ id, key }) => Object.freeze({ id, key })),
+    );
     setBusy(true);
     setMessage("");
-    pendingJobs.current.set(initial.id, { tool: targetTool, entries });
-    if (entries[0])
+    pendingJobs.current.set(initial.id, { tool: targetTool, entries: batch });
+    if (batch[0])
       setActiveArtifact({
         job: initial,
         index: 0,
-        fingerprint: entries[0].key,
-        imageId: entries[0].id,
+        fingerprint: batch[0].key,
+        imageId: batch[0].id,
         tool: targetTool,
+        batch,
       });
     let terminalFailure = false;
     try {
@@ -123,15 +130,16 @@ export function useJobManager({ sourcesRef, mountedRef, tool, pathname }: UseJob
         setActiveArtifact({
           job: completed,
           index: 0,
-          fingerprint: entries[0]?.key || "",
-          imageId: entries[0]?.id,
+          fingerprint: batch[0]?.key || "",
+          imageId: batch[0]?.id,
           tool: targetTool,
+          batch,
         });
         throw new Error(completed.error || "Processing failed");
       }
-      for (const entry of entries) {
+      for (const entry of batch) {
         const index = completed.outputs.findIndex((output) => output.client_image_id === entry.id);
-        const resolved = index >= 0 ? index : entries.length === 1 ? 0 : -1;
+        const resolved = index >= 0 ? index : batch.length === 1 ? 0 : -1;
         if (resolved >= 0 && sourcesRef.current.some((source) => source.id === entry.id))
           updateArtifact(targetTool, entry.id, {
             job: completed,
@@ -139,6 +147,7 @@ export function useJobManager({ sourcesRef, mountedRef, tool, pathname }: UseJob
             fingerprint: entry.key,
             imageId: entry.id,
             tool: targetTool,
+            batch,
           });
       }
       pendingJobs.current.delete(initial.id);
@@ -212,6 +221,7 @@ export function useJobManager({ sourcesRef, mountedRef, tool, pathname }: UseJob
               fingerprint: entry.key,
               imageId: entry.id,
               tool: pending.tool,
+              batch: pending.entries,
             });
         }
         pendingJobs.current.delete(result.id);

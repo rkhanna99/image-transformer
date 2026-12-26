@@ -31,6 +31,9 @@ def clear_job_uploads(root: Path) -> None:
             else:
                 continue
             removed += 1
-        except OSError:
-            logger.exception("Could not remove job artifacts in %s", entry)
-    logger.info("Removed %d job upload directories from %s", removed, root)
+        except OSError as exc:
+            logger.warning(
+                "Job artifact cleanup failed event=job_artifact_cleanup_failed error_class=%s",
+                type(exc).__name__,
+            )
+    logger.info("Removed %d job upload directories", removed)

@@ -7,9 +7,9 @@ from unittest.mock import patch
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
-from Pylette import Color, Palette
 
 from processing_scripts import image_transformer
+from processing_scripts.color_palette import Color, Palette
 from processing_scripts.helpers import (
     adjust_line_font, generate_metadata_image, get_palette_dimensions, get_proportions,
     local_display, setup_print_padding, to_dms,
@@ -111,6 +111,32 @@ class MetadataRendererTests(unittest.TestCase):
                     actual = image_transformer.process_image(str(source), photo_title=context.title, print_aspect_ratio=ratio)
                 self.assertEqual(actual.size, expected.size)
                 self.assertIsNone(ImageChops.difference(actual, expected).getbbox())
+
+    def test_original_palette_strip_matches_frozen_preupgrade_rgb_order(self):
+        expected = [
+            ((20, 100, 179), 0.23712158203125),
+            ((89, 84, 91), 0.1506500244140625),
+            ((225, 110, 37), 0.12750244140625),
+            ((117, 50, 167), 0.1262969970703125),
+            ((37, 169, 71), 0.1224365234375),
+            ((233, 189, 30), 0.118011474609375),
+            ((209, 30, 45), 0.11798095703125),
+        ]
+        palette = Palette([Color(rgb, frequency) for rgb, frequency in expected])
+        photo = Image.new('RGB', (700, 500), '#345678')
+        context = MetadataRenderContext(
+            photo=photo, metadata={}, palette=palette, original_photo_width=700,
+        )
+
+        rendered = RENDERERS['original'](
+            context, MetadataRenderOptions(style='original', show_gps=False),
+        )
+
+        self.assertEqual(rendered.size, (700, 674))
+        self.assertEqual(
+            [rendered.getpixel((50 + 100 * index, rendered.height - 1)) for index in range(7)],
+            [rgb for rgb, _ in expected],
+        )
 
     def test_new_styles_preserve_native_photo_and_reference_geometry(self):
         for size in [(1200, 800), (800, 1200), (1200, 1200), (2400, 150)]:

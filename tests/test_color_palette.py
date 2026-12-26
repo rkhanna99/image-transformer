@@ -1,11 +1,18 @@
+import hashlib
 import unittest
 from io import BytesIO
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import Image
 from werkzeug.datastructures import FileStorage
 
+from processing_scripts.color_palette import (
+    _original_rgb_sample,
+    extract_colors,
+    rgba_analysis_sample,
+)
 from services.image_upload_service import (
     extract_dominant_palette,
     palette_color_samples,
@@ -42,6 +49,84 @@ class TestColorPalette(unittest.TestCase):
                     palette.getpixel((x + 100, 100))
                     for x in range(0, palette.width, 200)
                 ]
+
+    def test_original_small_transparent_palette_keeps_rgb_and_frequency(self):
+        image = Image.new('RGBA', (8, 4))
+        for y in range(4):
+            for x in range(8):
+                color = (20, 90, 170, 0) if x < 6 else (230, 50, 35, 40)
+                image.putpixel((x, y), color)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'synthetic.png'
+            image.save(path)
+            palette = extract_colors(image=str(path), palette_size=2)
+        actual = [
+            (tuple(int(channel) for channel in color.rgb), color.freq)
+            for color in palette.colors
+        ]
+        self.assertEqual(actual, [((22, 89, 168), 0.75), ((222, 51, 39), 0.25)])
+
+    def test_original_path_palette_keeps_stable_equal_frequency_order(self):
+        image = Image.new('RGB', (20, 20))
+        for y in range(20):
+            for x in range(20):
+                image.putpixel((x, y), (255, 0, 0) if x < 10 else (0, 0, 255))
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / 'synthetic.png'
+            image.save(path)
+            palette = extract_colors(image=str(path), palette_size=2)
+        self.assertEqual(
+            [(tuple(int(channel) for channel in color.rgb), color.freq) for color in palette.colors],
+            [((2, 0, 252), 0.5), ((252, 0, 2), 0.5)],
+        )
+
+    def test_analysis_sample_keeps_red_before_green_for_tall_and_wide_images(self):
+        for size in ((67, 274), (274, 67)):
+            with self.subTest(size=size):
+                width, height = size
+                image = Image.new('RGBA', size)
+                if height > width:
+                    split = height // 2
+                    image.paste((255, 0, 0, 255), (0, 0, width, split))
+                    image.paste((0, 255, 0, 255), (0, split, width, height))
+                    first = (0, 0)
+                    last = (0, 255)
+                else:
+                    split = width // 2
+                    image.paste((255, 0, 0, 255), (0, 0, split, height))
+                    image.paste((0, 255, 0, 255), (split, 0, width, height))
+                    first = (0, 0)
+                    last = (255, 0)
+                with rgba_analysis_sample(image) as sample:
+                    self.assertEqual(sample.getpixel(first), (255, 0, 0, 255))
+                    self.assertEqual(sample.getpixel(last), (0, 255, 0, 255))
+
+    def test_analysis_samples_match_frozen_preupgrade_resize_hashes(self):
+        expected = {
+            (67, 274): ((63, 256), "d9e689201ed28c7ce29bddad76b7baf1e43bccd67e76074b79ff0ea23c2dcbb8"),
+            (1600, 400): ((256, 64), "92e9ad53461d5e0aca3005df57dfacef4293dc7e3f43ec0e594fedc7fe6cdde0"),
+            (15, 512): ((7, 256), "3c81caabf64b3771582dd164f0d42f410e89514d9b115297dc0dff761ca47202"),
+        }
+        for size, (expected_size, expected_hash) in expected.items():
+            with self.subTest(size=size):
+                width, height = size
+                pixels = np.random.default_rng(37).integers(
+                    0, 256, (height, width, 4), dtype=np.uint8
+                )
+                image = Image.fromarray(pixels)
+                with rgba_analysis_sample(image) as sample:
+                    self.assertEqual(sample.size, expected_size)
+                    self.assertEqual(
+                        hashlib.sha256(sample.tobytes()).hexdigest(), expected_hash
+                    )
+
+    def test_extreme_original_height_uses_bounded_horizontal_first_strips(self):
+        rng = np.random.default_rng(20261226)
+        image = Image.fromarray(rng.integers(0, 256, (16500, 8, 3), dtype=np.uint8))
+        with image.resize((256, image.height), reducing_gap=None) as horizontal:
+            with horizontal.resize((256, 256), reducing_gap=None) as expected:
+                with _original_rgb_sample(image) as actual:
+                    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
     def test_transparent_background_is_ignored(self):
         # 90% invisible black; visible pixels are 80% orange and 20% blue.

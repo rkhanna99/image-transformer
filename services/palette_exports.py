@@ -3,7 +3,6 @@
 import os
 from typing import Any
 
-from PIL import Image, UnidentifiedImageError
 from werkzeug.utils import secure_filename
 
 from services.image_upload_service import (
@@ -12,6 +11,7 @@ from services.image_upload_service import (
     save_color_palette_result,
 )
 from services.job_artifacts import create_job_folder
+from services.job_errors import job_error_message
 from services.job_store import JobStore
 from services.preview_analysis import PreviewAnalysisCache
 from services.preview_source_store import PreviewSourceStore
@@ -36,11 +36,15 @@ class PaletteExportService:
             source="palette",
             total_items=1,
         )
-        job_folder = create_job_folder(self.upload_root, job["id"])
         try:
+            job_folder = create_job_folder(self.upload_root, job["id"])
             output_path = process_color_palette(image, count, str(job_folder))
         except Exception as exc:
-            self.job_store.update_job(job["id"], status="failed", error=str(exc))
+            self.job_store.update_job(
+                job["id"],
+                status="failed",
+                error=job_error_message(exc),
+            )
             raise
 
         filename = os.path.basename(output_path)
@@ -91,9 +95,13 @@ class PaletteExportService:
                 )
                 job_folder = create_job_folder(self.upload_root, job["id"])
                 result = process_color_palette_result(image, count, str(job_folder))
-        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
+        except Exception as exc:
             if job is not None:
-                self.job_store.update_job(job["id"], status="failed", error=str(exc))
+                self.job_store.update_job(
+                    job["id"],
+                    status="failed",
+                    error=job_error_message(exc),
+                )
             raise
 
         filename = os.path.basename(result["output_path"])
