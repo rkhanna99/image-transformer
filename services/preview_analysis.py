@@ -7,9 +7,12 @@ import threading
 from typing import Any
 
 from PIL import Image, ImageOps
-from Pylette import extract_colors
 
-from processing_scripts.color_palette import extract_dominant_palette
+from processing_scripts.color_palette import (
+    extract_colors,
+    extract_dominant_palette,
+    rgba_analysis_sample,
+)
 from processing_scripts.helpers import apply_location_to_metadata, get_raw_image_metadata
 from services.preview_source_store import PreviewSource, PreviewSourceStore
 
@@ -87,9 +90,10 @@ class PreviewAnalysisCache:
             else:
                 if analysis.sample is None:
                     with Image.open(source.original_path) as source_image:
-                        sample = ImageOps.exif_transpose(source_image).convert("RGBA")
-                        sample.thumbnail((_ANALYSIS_MAX_EDGE, _ANALYSIS_MAX_EDGE))
-                        analysis.sample = sample.copy()
+                        with ImageOps.exif_transpose(source_image) as oriented:
+                            analysis.sample = rgba_analysis_sample(
+                                oriented, _ANALYSIS_MAX_EDGE
+                            )
                     with self._lock:
                         self._metrics["analysis_samples"] += 1
                 palette = extract_dominant_palette(analysis.sample, count)

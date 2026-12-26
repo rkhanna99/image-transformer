@@ -4,8 +4,6 @@ from geopy.exc import GeocoderServiceError, GeocoderTimedOut
 import logging
 from PIL import Image, ImageOps, ExifTags, ImageDraw, ImageFont
 from PIL.ExifTags import TAGS, GPSTAGS
-from Pylette import extract_colors
-from Pylette import Palette
 from datetime import datetime
 from functools import lru_cache
 from timezonefinder import TimezoneFinder
@@ -511,7 +509,7 @@ def get_palette_dimensions(img, num_colors):
     palette_height = (10 / 100) * img_dimensions["img_height"]
     return {"palette_width": palette_width, "palette_height": palette_height}
 
-# Helper function that will override the Pylette display function
+# Render an application palette as square color tiles.
 def local_display(self, w: float = 50.0, h: float = 50.0, save_to_file: bool = False, filename: str = "color_palette", extension: str = "jpg",) -> Image:
     """
     Displays the color palette as an image, with an option for saving the image.

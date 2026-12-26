@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from PIL import Image, ImageDraw, ImageFont
-from Pylette import Palette
+from processing_scripts.color_palette import Palette
 
 from processing_scripts.helpers import (
     dms_to_decimal, generate_metadata_image, get_palette_dimensions,

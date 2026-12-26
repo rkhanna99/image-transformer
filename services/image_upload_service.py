@@ -4,9 +4,12 @@ from processing_scripts.metadata_renderers import MetadataRenderOptions
 from processing_scripts.helpers import *
 import os
 import uuid
-from Pylette import extract_colors
 from PIL import Image, ImageOps
-from processing_scripts.color_palette import extract_dominant_palette, palette_color_samples
+from processing_scripts.color_palette import (
+    extract_colors,
+    extract_dominant_palette,
+    palette_color_samples,
+)
 
 
 def process_color_palette(file, num_colors, upload_folder):

@@ -4,9 +4,8 @@ from pathlib import Path
 import math
 
 from PIL import Image, ImageOps
-from Pylette import extract_colors
 
-from processing_scripts.color_palette import extract_dominant_palette
+from processing_scripts.color_palette import extract_colors, extract_dominant_palette
 from processing_scripts.helpers import get_image_metadata, get_proportions, save_image, setup_print_padding
 from processing_scripts.metadata_renderers import (
     MetadataRenderContext,
