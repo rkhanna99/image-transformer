@@ -302,6 +302,14 @@ export default function App() {
     : activeArtifact?.tool === tool
       ? activeArtifact.job
       : selectedArtifact?.job || null;
+  const selectedBatch =
+    !isResults && currentJob
+      ? selectedArtifact?.job.id === currentJob.id
+        ? selectedArtifact.batch
+        : activeArtifact?.job.id === currentJob.id
+          ? activeArtifact.batch
+          : undefined
+      : undefined;
   const {
     currentMetadataArtifact,
     currentBorderArtifact,
@@ -313,7 +321,9 @@ export default function App() {
     artifacts,
     selectedSource,
     selectedArtifact,
+    selectedBatch,
     currentJob,
+    isSavedResult: isResults,
     tool,
     borderSize,
     borderRatio,
