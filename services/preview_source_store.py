@@ -16,16 +16,22 @@ import threading
 import time
 from typing import BinaryIO, Callable, Iterator
 from uuid import uuid4
-import warnings
 
-from PIL import Image, ImageOps, UnidentifiedImageError
-from werkzeug.utils import secure_filename
+from PIL import Image, ImageOps
+
+from services.image_intake import (
+    DEFAULT_MAX_IMAGE_PIXELS,
+    ImageIntakeInvalid,
+    ImageIntakeTooLarge,
+    effective_pixel_limit,
+    inspect_image,
+)
 
 logger = logging.getLogger("image_transformer.previews.sources")
 
 DEFAULT_IDLE_TTL_SECONDS = 30 * 60
 DEFAULT_MAX_SOURCE_BYTES = 100 * 1024 * 1024
-DEFAULT_MAX_SOURCE_PIXELS = 100_000_000
+DEFAULT_MAX_SOURCE_PIXELS = DEFAULT_MAX_IMAGE_PIXELS
 DEFAULT_MAX_TOTAL_BYTES = 1024 * 1024 * 1024
 DEFAULT_MAX_SOURCE_COUNT = 20
 DEFAULT_DISPLAY_MAX_EDGE = 1200
@@ -258,27 +264,32 @@ class PreviewSourceStore:
                     digest.update(chunk)
             if byte_size == 0:
                 raise PreviewSourceInvalid("The selected image is empty.")
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                try:
-                    with Image.open(original_path) as image:
-                        width, height = self._oriented_size(image)
-                        image_format = image.format or "UNKNOWN"
-                        if width <= 0 or height <= 0 or width * height > self.max_source_pixels:
-                            raise PreviewSourceTooLarge(
-                                f"Preview source images must contain {self.max_source_pixels:,} pixels or fewer."
-                            )
-                        if image_format not in Image.OPEN:
-                            raise PreviewSourceInvalid("The selected image format is not supported.")
-                except PreviewSourceError:
-                    raise
-                except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-                    raise PreviewSourceTooLarge("The selected image is too large to preview.") from exc
-                except (OSError, UnidentifiedImageError, ValueError) as exc:
-                    raise PreviewSourceInvalid("Unable to read this image. Choose a valid, supported image file.") from exc
+            try:
+                with original_path.open("rb") as image_stream:
+                    inspection = inspect_image(
+                        image_stream,
+                        filename,
+                        max_bytes=self.max_source_bytes,
+                        max_pixels=self.max_source_pixels,
+                    )
+            except ImageIntakeTooLarge as exc:
+                if exc.limit_kind == "pixels":
+                    message = (
+                        f"Preview source images must contain "
+                        f"{effective_pixel_limit(self.max_source_pixels):,} pixels or fewer."
+                    )
+                else:
+                    max_megabytes = max(1, self.max_source_bytes // (1024 * 1024))
+                    message = f"Preview source images must be {max_megabytes} MB or smaller."
+                raise PreviewSourceTooLarge(message) from exc
+            except ImageIntakeInvalid as exc:
+                raise PreviewSourceInvalid(str(exc)) from exc
+
+            width, height = inspection.width, inspection.height
+            image_format = inspection.image_format
 
             now = self._clock()
-            safe_filename = secure_filename(filename) or "image"
+            safe_filename = inspection.safe_filename
             source = PreviewSource(
                 source_id=source_id,
                 owner_hash=self.workspace_hash(workspace_id),
@@ -365,17 +376,20 @@ class PreviewSourceStore:
             temporary_path = source.directory / "display.png.tmp"
             writer = None
             try:
-                with warnings.catch_warnings():
-                    warnings.simplefilter("error", Image.DecompressionBombWarning)
-                    with Image.open(source.original_path) as image:
-                        image.thumbnail((self.display_max_edge, self.display_max_edge))
-                        image = ImageOps.exif_transpose(image)
-                        has_alpha = "A" in image.getbands() or "transparency" in image.info
-                        display = image.convert("RGBA" if has_alpha else "RGB")
-                        with temporary_path.open("xb") as destination:
-                            writer = _ReservedImageWriter(self, destination, source.source_id)
-                            display.save(writer, format="PNG", optimize=False)
-                            writer.flush()
+                effective_limit = effective_pixel_limit(self.max_source_pixels)
+                if source.width * source.height > effective_limit:
+                    raise PreviewSourceTooLarge(
+                        f"Preview source images must contain {effective_limit:,} pixels or fewer."
+                    )
+                with Image.open(source.original_path) as image:
+                    image.thumbnail((self.display_max_edge, self.display_max_edge))
+                    image = ImageOps.exif_transpose(image)
+                    has_alpha = "A" in image.getbands() or "transparency" in image.info
+                    display = image.convert("RGBA" if has_alpha else "RGB")
+                    with temporary_path.open("xb") as destination:
+                        writer = _ReservedImageWriter(self, destination, source.source_id)
+                        display.save(writer, format="PNG", optimize=False)
+                        writer.flush()
                 with self._lock:
                     # Promote the reserved bytes to committed source storage in
                     # one locked step so concurrent uploads see the full cost.
@@ -431,17 +445,6 @@ class PreviewSourceStore:
             for directory in self.root.iterdir():
                 if directory.is_dir() and directory.name not in self._sources:
                     shutil.rmtree(directory, ignore_errors=True)
-
-    @staticmethod
-    def _oriented_size(image: Image.Image) -> tuple[int, int]:
-        width, height = image.size
-        try:
-            orientation = image.getexif().get(274)
-        except (AttributeError, OSError, ValueError):
-            orientation = None
-        if orientation in {5, 6, 7, 8}:
-            return height, width
-        return width, height
 
     def _touch(self, source: PreviewSource, now: float) -> None:
         source.last_accessed_at = now

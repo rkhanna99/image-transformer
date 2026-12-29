@@ -36,14 +36,27 @@ def create_previews_blueprint(runtime):
     @previews.post("/api/preview-sources")
     def register_preview_source():
         source_store = runtime.preview_source_store
-        request.max_content_length = source_store.max_source_bytes + 128 * 1024
+        route_limit = source_store.max_source_bytes + 128 * 1024
+        request.max_content_length = min(request.max_content_length or route_limit, route_limit)
+        limit_error = (
+            {"error": "The uploaded request is too large. Reduce its size and try again."}
+            if request.max_content_length < route_limit
+            else {
+                "error": (
+                    "Preview source images must be "
+                    f"{max(1, source_store.max_source_bytes // (1024 * 1024))} MB or smaller."
+                )
+            }
+        )
         try:
-            image = request.files.get("image")
+            if any(name != "image" for name in request.files.keys()):
+                return jsonify({"error": "Use the image field for the uploaded file."}), 400
+            image_parts = request.files.getlist("image")
+            if len(image_parts) > 1:
+                return jsonify({"error": "Provide one image file for this request."}), 400
+            image = image_parts[0] if image_parts else None
         except RequestEntityTooLarge:
-            limit_megabytes = max(1, source_store.max_source_bytes // (1024 * 1024))
-            return jsonify({
-                "error": f"Preview source images must be {limit_megabytes} MB or smaller."
-            }), 413
+            return jsonify(limit_error), 413
         if image is None or not image.filename:
             return jsonify({"error": "Please select an image."}), 400
         try:
@@ -121,7 +134,8 @@ def create_previews_blueprint(runtime):
 
     @previews.post("/api/previews/metadata")
     def metadata_preview():
-        request.max_content_length = 64 * 1024
+        route_limit = 64 * 1024
+        request.max_content_length = min(request.max_content_length or route_limit, route_limit)
         payload = request.get_json(silent=True)
         if not isinstance(payload, dict):
             return jsonify({"error": "Preview request must be a JSON object."}), 400
