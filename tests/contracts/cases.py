@@ -118,12 +118,6 @@ ROUTE_CASES = (
 GET_ROUTE_CASES = tuple(case for case in ROUTE_CASES if case.method == "GET")
 KNOWN_BASELINE_DELTAS = (
     (
-        "POST",
-        "/api/qr-code",
-        400,
-        "The current uploaded-reference byte-limit failure is 400; the corrected ledger requires 413.",
-    ),
-    (
         "GET",
         "/static/uploads/jobs/<job_id>/<path:filename>/",
         200,
@@ -168,7 +162,7 @@ NEGATIVE_CASES = (
     NegativeCase("palette API missing image", "POST", "/api/palette", 400, "missing_palette_image"),
     NegativeCase("preview source missing image", "POST", "/api/preview-sources", 400, "missing_source_image"),
     NegativeCase("preview source over limit", "POST", "/api/preview-sources", 413, "large_source_image"),
-    NegativeCase("QR file byte limit baseline response", "POST", "/api/qr-code", 400, "large_qr_file"),
+    NegativeCase("QR file byte limit", "POST", "/api/qr-code", 413, "large_qr_file"),
     NegativeCase("QR aggregate request limit", "POST", "/api/qr-code", 413, "large_qr_request"),
     NegativeCase("foreign staged display", "GET", "/api/preview-sources/<source_id>/display", 404, "foreign_display"),
     NegativeCase("foreign staged release", "DELETE", "/api/preview-sources/<source_id>", 404, "foreign_release"),

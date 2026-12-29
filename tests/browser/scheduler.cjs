@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const workspace = require('./workspace.cjs');
+const transport = require('./transport.cjs');
 
 const projectRoot = path.resolve(__dirname, '../..');
 
@@ -53,6 +54,7 @@ const flush = async () => {
 };
 
 async function loadTypeScriptModule(relativePath) {
+    if (relativePath === 'frontend/src/lib/toolkitApi.ts') return transport.loadToolkitApi();
     const tsPath = path.join(projectRoot, 'frontend/node_modules/typescript');
     const ts = require(tsPath);
     const filePath = path.join(projectRoot, relativePath);
@@ -81,6 +83,7 @@ async function assertApiDeadline(api, makeCall, label, { hangingBody = false } =
         if (hangingBody) {
             return {
                 ok: true,
+                headers: new Headers({ 'Content-Type': 'image/jpeg' }),
                 blob: () => new Promise(() => {}),
                 json: () => new Promise(() => {}),
             };

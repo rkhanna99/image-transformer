@@ -132,7 +132,7 @@ class HttpContractTests(unittest.TestCase):
 
         self.assertEqual(len(ROUTE_CASES), 25)
         self.assertEqual(len(expected), 24)
-        self.assertEqual(len(KNOWN_BASELINE_DELTAS), 2)
+        self.assertEqual(len(KNOWN_BASELINE_DELTAS), 1)
         self.assertEqual(actual, expected)
         self.assertEqual(
             {case.method for case in ROUTE_CASES if case.path == "/palette"},
@@ -141,7 +141,6 @@ class HttpContractTests(unittest.TestCase):
         baseline_deltas = {
             (method, path, status) for method, path, status, _reason in KNOWN_BASELINE_DELTAS
         }
-        self.assertIn(("POST", "/api/qr-code", 400), baseline_deltas)
         self.assertIn(
             (
                 "GET",

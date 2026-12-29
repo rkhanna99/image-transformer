@@ -1,3 +1,11 @@
+import {
+  ApiResponseError,
+  readPalettePreviewResponse,
+  readPreviewSourceResponse,
+  readProcessingJob,
+  readQrCodeResult,
+  readResolvedLocationResponse,
+} from './apiResponses';
 import type { BorderSubmission, MetadataBatchSubmission, MetadataSubmission, PalettePreviewResponse, PreviewSourceResponse, ProcessingJob, QrCodeResult, ResolvedLocation } from '../types/toolkit';
 
 class ApiRequestError extends Error {
@@ -5,6 +13,10 @@ class ApiRequestError extends Error {
     super(message);
     this.name = 'ApiRequestError';
   }
+}
+
+export function isApiRequestError(error: unknown): error is ApiRequestError {
+  return error instanceof ApiRequestError;
 }
 
 const PREVIEW_REQUEST_DEADLINE_MS = 30_000;
@@ -71,21 +83,40 @@ function withDeadline<T>(
   });
 }
 
+async function requestError(response: Response, signal?: AbortSignal | null): Promise<ApiRequestError> {
+  let data: unknown = null;
+  try {
+    data = await response.json();
+  } catch {
+    if (signal?.aborted) throw consumerAbortError(signal);
+  }
+  const message = data && typeof data === 'object' && 'error' in data && typeof data.error === 'string' && data.error
+    ? data.error
+    : `Request failed (${response.status})`;
+  return new ApiRequestError(message, response.status);
+}
+
+async function requireSuccessfulResponse(response: Response, signal?: AbortSignal | null): Promise<void> {
+  if (!response.ok) throw await requestError(response, signal);
+}
+
 async function requestJson<T>(
   path: string,
+  read: (value: unknown) => T,
   init?: RequestInit,
   deadline?: { signal?: AbortSignal; timeoutMs: number },
 ): Promise<T> {
   const execute = async (requestInit?: RequestInit): Promise<T> => {
     const response = await fetch(path, requestInit);
-    const data: unknown = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      const message = data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
-        ? data.error
-        : `Request failed (${response.status})`;
-      throw new ApiRequestError(message, response.status);
+    await requireSuccessfulResponse(response, requestInit?.signal);
+    let data: unknown;
+    try {
+      data = await response.json();
+    } catch {
+      if (requestInit?.signal?.aborted) throw consumerAbortError(requestInit.signal);
+      throw new ApiResponseError();
     }
-    return data as T;
+    return read(data);
   };
 
   if (!deadline) return execute(init);
@@ -101,14 +132,12 @@ async function requestBlobWithDeadline(
 ): Promise<Blob> {
   return withDeadline(signal, PREVIEW_REQUEST_DEADLINE_MS, async requestSignal => {
     const response = await fetch(path, { ...init, signal: requestSignal });
-    if (!response.ok) {
-      const data: unknown = await response.json().catch(() => ({}));
-      const message = data && typeof data === 'object' && 'error' in data && typeof data.error === 'string'
-        ? data.error
-        : `Request failed (${response.status})`;
-      throw new ApiRequestError(message, response.status);
-    }
-    return response.blob();
+    await requireSuccessfulResponse(response, requestSignal);
+    const contentType = response.headers.get('Content-Type')?.split(';', 1)[0].trim().toLowerCase();
+    if (contentType !== 'image/jpeg') throw new ApiResponseError();
+    const blob = await response.blob();
+    if (blob.size === 0) throw new ApiResponseError();
+    return blob;
   });
 }
 
@@ -117,6 +146,7 @@ export function registerPreviewSource(file: File, signal?: AbortSignal): Promise
   form.append('image', file);
   return requestJson(
     '/api/preview-sources',
+    readPreviewSourceResponse,
     { method: 'POST', body: form },
     { signal, timeoutMs: REGISTRATION_DEADLINE_MS },
   );
@@ -141,7 +171,7 @@ export function requestMetadataPreview(
 }
 
 export function resolveAddress(address: string): Promise<ResolvedLocation> {
-  return requestJson('/api/location/resolve', {
+  return requestJson('/api/location/resolve', readResolvedLocationResponse, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ address }),
@@ -149,39 +179,32 @@ export function resolveAddress(address: string): Promise<ResolvedLocation> {
 }
 
 export function requestPalettePreview(sourceId: string, count: number, signal?: AbortSignal): Promise<PalettePreviewResponse> {
-  return requestJson('/api/previews/palette', {
+  return requestJson('/api/previews/palette', value => readPalettePreviewResponse(value, { sourceId, count }), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ source_id: sourceId, count }),
   }, { signal, timeoutMs: PREVIEW_REQUEST_DEADLINE_MS });
 }
 
-function multipartFile(file: File, field: string, payload: unknown): FormData {
-  const form = new FormData();
-  form.append(field, file);
-  form.append('payload', JSON.stringify(payload));
-  return form;
-}
-
 export function submitMetadataImage(file: File | null, payload: MetadataSubmission): Promise<ProcessingJob> {
   const form = new FormData();
   if (file) form.append('image', file);
   form.append('payload', JSON.stringify(payload));
-  return requestJson('/process-image', { method: 'POST', body: form });
+  return requestJson('/process-image', readProcessingJob, { method: 'POST', body: form });
 }
 
 export function submitMetadataBatch(files: File[], payload: MetadataBatchSubmission): Promise<ProcessingJob> {
   const form = new FormData();
   files.forEach((file) => form.append('images', file));
   form.append('payload', JSON.stringify(payload));
-  return requestJson('/process-images', { method: 'POST', body: form });
+  return requestJson('/process-images', readProcessingJob, { method: 'POST', body: form });
 }
 
 export function submitBorderBatch(files: File[], payload: BorderSubmission): Promise<ProcessingJob> {
   const form = new FormData();
   files.forEach((file) => form.append('images', file));
   form.append('payload', JSON.stringify(payload));
-  return requestJson('/white-border', { method: 'POST', body: form });
+  return requestJson('/white-border', readProcessingJob, { method: 'POST', body: form });
 }
 
 export function submitPalette(file: File | null, colorCount: number, clientImageId: string, sourceId?: string): Promise<ProcessingJob> {
@@ -190,20 +213,20 @@ export function submitPalette(file: File | null, colorCount: number, clientImage
   if (sourceId) form.append('source_id', sourceId);
   form.append('num_colors', String(colorCount));
   form.append('clientImageId', clientImageId);
-  return requestJson('/api/palette', { method: 'POST', body: form });
+  return requestJson('/api/palette', readProcessingJob, { method: 'POST', body: form });
 }
 
 export function requestQrCode(form: FormData, signal?: AbortSignal): Promise<QrCodeResult> {
-  return requestJson('/api/qr-code', {
+  return requestJson('/api/qr-code', readQrCodeResult, {
     method: 'POST',
     body: form,
   }, { signal, timeoutMs: PREVIEW_REQUEST_DEADLINE_MS });
 }
 
 export function getJob(jobId: string): Promise<ProcessingJob> {
-  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+  return requestJson(`/api/jobs/${encodeURIComponent(jobId)}`, readProcessingJob);
 }
 
 export function refreshJob(statusUrl: string, signal?: AbortSignal): Promise<ProcessingJob> {
-  return requestJson(statusUrl, { signal });
+  return requestJson(statusUrl, readProcessingJob, { signal });
 }

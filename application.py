@@ -5,8 +5,9 @@ import os
 from pathlib import Path
 import secrets
 
-from flask import Flask
+from flask import Flask, jsonify, render_template, request
 from livereload import Server
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from routers.jobs import create_jobs_blueprint
 from routers.location import create_location_blueprint
@@ -16,7 +17,11 @@ from routers.previews import create_previews_blueprint
 from routers.qr import create_qr_blueprint
 from runtime import RuntimeSettings, create_runtime
 from services.job_uploads import upload_root
+from services.image_intake import DEFAULT_MAX_IMAGE_PIXELS
 from services.preview_source_store import DEFAULT_MAX_SOURCE_BYTES
+
+
+DEFAULT_MAX_REQUEST_BYTES = 256 * 1024 * 1024
 
 
 logger = logging.getLogger("image_transformer.app")
@@ -72,7 +77,7 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
         TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS=int(
             overrides.get(
                 "TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS",
-                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS", 100_000_000),
+                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS", DEFAULT_MAX_IMAGE_PIXELS),
             )
         ),
         TOOLKIT_PREVIEW_MAX_TOTAL_BYTES=int(
@@ -105,6 +110,24 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
         FLASK_ENV=overrides.get("FLASK_ENV", os.getenv("FLASK_ENV", "")),
         FLASK_DEBUG=overrides.get("FLASK_DEBUG", os.getenv("FLASK_DEBUG", "true")),
         TOOLKIT_RELOAD=overrides.get("TOOLKIT_RELOAD", os.getenv("TOOLKIT_RELOAD", "0")),
+        MAX_CONTENT_LENGTH=int(
+            overrides.get(
+                "MAX_CONTENT_LENGTH",
+                overrides.get(
+                    "TOOLKIT_MAX_REQUEST_BYTES",
+                    os.getenv("TOOLKIT_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES),
+                ),
+            )
+        ),
+        MAX_FORM_MEMORY_SIZE=int(
+            overrides.get(
+                "MAX_FORM_MEMORY_SIZE",
+                overrides.get("TOOLKIT_MAX_FORM_MEMORY_BYTES", os.getenv("TOOLKIT_MAX_FORM_MEMORY_BYTES", 1024 * 1024)),
+            )
+        ),
+        MAX_FORM_PARTS=int(
+            overrides.get("MAX_FORM_PARTS", overrides.get("TOOLKIT_MAX_FORM_PARTS", os.getenv("TOOLKIT_MAX_FORM_PARTS", 128)))
+        ),
         SEND_FILE_MAX_AGE_DEFAULT=3600,
     )
     app.config.update(overrides)
@@ -138,6 +161,16 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
 
     if str(app.config["TOOLKIT_TEST_METRICS"]).lower() in {"1", "true"}:
         app.register_blueprint(create_test_metrics_blueprint(runtime))
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def request_too_large(_exc):
+        if request.method == "POST" and request.path == "/palette":
+            return render_template(
+                "palette_validation.html",
+                error="The uploaded request is too large. Please reduce the image or choose another.",
+                num_colors="",
+            ), 413
+        return jsonify({"error": "The uploaded request is too large. Reduce its size and try again."}), 413
 
     return app
 

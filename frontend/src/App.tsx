@@ -49,7 +49,7 @@ export default function App() {
     ensurePreviewSource,
     retainPreviewSource,
   } = workspace;
-  const jobs = useJobManager({ sourcesRef, mountedRef, tool, pathname });
+  const jobs = useJobManager({ sources, sourcesRef, mountedRef, tool, pathname });
   const {
     artifacts,
     setArtifacts,
@@ -71,6 +71,8 @@ export default function App() {
     savedPollingError,
     setSavedPollingError,
     recoveryJobs,
+    recoveryLinks,
+    dismissRecoveryLink,
     updateArtifact,
     startJob,
     retryJob,
@@ -403,13 +405,46 @@ export default function App() {
         dark,
         onDrop: dropHandler,
         onChooseFiles: uploadClick,
-        onRequestSourceDisplay: async (source) => {
-          try {
-            const sourceId = await ensurePreviewSource(source);
-            return sourceId ? `/api/preview-sources/${encodeURIComponent(sourceId)}/display` : null;
-          } catch {
-            return null;
-          }
+        onRequestSourceDisplay: ({ source, forceRefresh, signal }) => {
+          const isCurrentSource = () =>
+            sourcesRef.current.some(
+              (item) => item.id === source.id && item.previewUrl === source.previewUrl,
+            );
+          if (signal.aborted || !isCurrentSource()) return Promise.resolve(null);
+          return new Promise((resolve) => {
+            let settled = false;
+            const finish = (url: string | null) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", abortRequest);
+              resolve(url);
+            };
+            const abortRequest = () => finish(null);
+            signal.addEventListener("abort", abortRequest, { once: true });
+            if (signal.aborted) {
+              abortRequest();
+              return;
+            }
+
+            previewScheduler.queue.schedule(
+              `border-display:${source.id}`,
+              0,
+              async (queueSignal) => {
+                if (signal.aborted || queueSignal.aborted || !isCurrentSource()) return null;
+                let sourceId: string | null;
+                try {
+                  sourceId = await ensurePreviewSource(source, forceRefresh);
+                } catch {
+                  return null;
+                }
+                if (signal.aborted || queueSignal.aborted || !sourceId || !isCurrentSource())
+                  return null;
+                return `/api/preview-sources/${encodeURIComponent(sourceId)}/display`;
+              },
+              finish,
+              () => finish(null),
+            );
+          });
         },
         onDimensions: (sourceId, width, height) =>
           setSources((items) =>
@@ -597,6 +632,29 @@ export default function App() {
           </span>
           <button className="btn-secondary" disabled={busy} onClick={() => void retryJob(jobId)}>
             Retry status
+          </button>
+        </div>
+      ))}
+      {Object.entries(recoveryLinks).map(([jobId, recovery]) => (
+        <div
+          key={`recovered-${jobId}`}
+          className="mx-auto flex max-w-[1800px] flex-wrap items-center justify-between gap-2 px-4 pb-2 text-sm text-[var(--fg-secondary)] md:px-8"
+        >
+          <span className="notice flex-1">
+            Some {recovery.tool} outputs were superseded by newer results. {" "}
+            <a
+              data-testid="recovered-saved-link"
+              className="underline"
+              href={recovery.url}
+            >
+              Open saved results
+            </a>
+          </span>
+          <button
+            className="btn-secondary"
+            onClick={() => dismissRecoveryLink(jobId)}
+          >
+            Dismiss
           </button>
         </div>
       ))}

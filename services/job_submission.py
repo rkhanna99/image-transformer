@@ -6,6 +6,7 @@ from pathlib import Path
 
 from processing_scripts.metadata_renderers import MetadataRenderOptions
 from services import job_artifacts
+from services.image_intake import ImageInspection, inspect_image
 from services.job_queue import JobQueue
 from services.job_store import JobStore
 from services.preview_analysis import PreviewAnalysisCache
@@ -36,6 +37,8 @@ class JobSubmissionService:
         if not payload.sourceId and not upload:
             raise ValueError("No file uploaded")
 
+        inspections = self._inspect_uploads([upload]) if upload is not None else []
+
         with ExitStack() as leases:
             source = (
                 leases.enter_context(
@@ -57,7 +60,9 @@ class JobSubmissionService:
                 saved_item = (
                     job_artifacts.save_staged_source(source, job_folder, 0)
                     if source is not None
-                    else job_artifacts.save_uploaded_files([upload], job_folder)[0]
+                    else job_artifacts.save_uploaded_files(
+                        [upload], job_folder, inspections=inspections
+                    )[0]
                 )
                 item = {
                     **saved_item,
@@ -90,6 +95,8 @@ class JobSubmissionService:
         if not payload.images:
             raise ValueError("At least one image is required")
 
+        inspections = self._inspect_uploads(uploads)
+
         with ExitStack() as leases:
             staged_sources = {}
             for source_id in dict.fromkeys(
@@ -108,7 +115,11 @@ class JobSubmissionService:
             accepted = False
             try:
                 job_folder = job_artifacts.create_job_folder(self.upload_root, job["id"])
-                saved_uploads = job_artifacts.save_uploaded_files(uploads, job_folder)
+                saved_uploads = job_artifacts.save_uploaded_files(
+                    uploads,
+                    job_folder,
+                    inspections=inspections,
+                )
                 uploaded_by_index = {
                     index: item for index, item in enumerate(saved_uploads)
                 }
@@ -165,6 +176,8 @@ class JobSubmissionService:
         if total_items < 1:
             raise ValueError("No file uploaded")
 
+        inspections = self._inspect_uploads(uploads)
+
         with ExitStack() as leases:
             staged_sources = {}
             for source_id in dict.fromkeys(
@@ -187,6 +200,7 @@ class JobSubmissionService:
                     uploads,
                     job_folder,
                     payload.clientImageIds if payload.sourceIds is None else None,
+                    inspections=inspections,
                 )
                 items = []
                 if payload.sourceIds is None:
@@ -236,3 +250,14 @@ class JobSubmissionService:
             self.job_store.delete_job(job_id)
             return
         job_artifacts.discard_unsubmitted_job(self.job_store, job_id, job_folder)
+
+    def _inspect_uploads(self, uploads) -> list[ImageInspection]:
+        return [
+            inspect_image(
+                upload.stream,
+                upload.filename,
+                max_bytes=self.preview_source_store.max_source_bytes,
+                max_pixels=self.preview_source_store.max_source_pixels,
+            )
+            for upload in uploads
+        ]

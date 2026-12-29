@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PIL import Image, UnidentifiedImageError
+from processing_scripts.canvas_limits import CANVAS_LIMIT_ERROR
 
 
 SAFE_JOB_ERROR = "Unable to process this job. Check the image and settings, then try again."
@@ -22,6 +23,7 @@ _SAFE_JOB_MESSAGES = frozenset({
     "Unable to read this image. Please upload a valid, supported image file.",
     "Unable to read this image. Choose a valid, supported image file.",
     "Job interrupted by application restart",
+    CANVAS_LIMIT_ERROR,
 })
 
 _SAFE_LOCATION_MESSAGES = frozenset({
