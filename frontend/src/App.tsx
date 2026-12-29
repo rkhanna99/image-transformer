@@ -49,7 +49,7 @@ export default function App() {
     ensurePreviewSource,
     retainPreviewSource,
   } = workspace;
-  const jobs = useJobManager({ sourcesRef, mountedRef, tool, pathname });
+  const jobs = useJobManager({ sources, sourcesRef, mountedRef, tool, pathname });
   const {
     artifacts,
     setArtifacts,
@@ -71,6 +71,8 @@ export default function App() {
     savedPollingError,
     setSavedPollingError,
     recoveryJobs,
+    recoveryLinks,
+    dismissRecoveryLink,
     updateArtifact,
     startJob,
     retryJob,
@@ -597,6 +599,29 @@ export default function App() {
           </span>
           <button className="btn-secondary" disabled={busy} onClick={() => void retryJob(jobId)}>
             Retry status
+          </button>
+        </div>
+      ))}
+      {Object.entries(recoveryLinks).map(([jobId, recovery]) => (
+        <div
+          key={`recovered-${jobId}`}
+          className="mx-auto flex max-w-[1800px] flex-wrap items-center justify-between gap-2 px-4 pb-2 text-sm text-[var(--fg-secondary)] md:px-8"
+        >
+          <span className="notice flex-1">
+            Some {recovery.tool} outputs were superseded by newer results. {" "}
+            <a
+              data-testid="recovered-saved-link"
+              className="underline"
+              href={recovery.url}
+            >
+              Open saved results
+            </a>
+          </span>
+          <button
+            className="btn-secondary"
+            onClick={() => dismissRecoveryLink(jobId)}
+          >
+            Dismiss
           </button>
         </div>
       ))}
