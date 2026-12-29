@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from PIL import Image, ImageDraw, ImageFont
+from processing_scripts.canvas_limits import checked_size
 from processing_scripts.color_palette import Palette
 
 from processing_scripts.helpers import (
     dms_to_decimal, generate_metadata_image, get_palette_dimensions,
-    get_proportions, local_display,
+    get_proportions, local_display, local_display_size, metadata_header_size,
 )
 
 
@@ -188,6 +189,7 @@ def _colors(options):
 
 
 def _photo_rgb(photo, background):
+    checked_size(*photo.size)
     if "A" in photo.getbands() or "transparency" in photo.info:
         rgba = photo.convert("RGBA")
         result = Image.new("RGB", photo.size, background)
@@ -210,8 +212,80 @@ def _swatches(draw, context, options, right, y, sw, sh, gap, radius, scale, outl
     return width
 
 
+def card_layout(photo_size):
+    width, height = photo_size
+    scale = width / 1200
+    pad, footer = max(1, round(48 * scale)), max(1, round(188 * scale))
+    return (width + 2 * pad, height + pad + footer), pad, footer
+
+
+def film_layout(photo_size):
+    width, height = photo_size
+    scale = width / 1200
+    side, top, bottom = (max(1, round(value * scale)) for value in (64, 56, 130))
+    return (width + 2 * side, height + top + bottom), side, top, bottom
+
+
+def overlay_layout(photo_size):
+    """Return renderer geometry; gradient and panel remain inside the photo."""
+    width, height = photo_size
+    scale = min(width / 1200, height / 260)
+    gradient_height = min(height, max(1, round(260 * scale)))
+    margin = max(0, round(36 * scale))
+    panel_height = min(height - margin, max(1, round(132 * scale)))
+    panel_width = max(1, width - margin * 2)
+    y = height - panel_height - margin
+    return scale, (width, gradient_height), margin, (panel_width, panel_height), y
+
+
+def metadata_composition_size(context, options):
+    """Check all renderer frames and return the exact native composition size."""
+    photo = context.photo
+    checked_size(*photo.size)
+
+    if options.style == "original":
+        header_size = metadata_header_size(photo.width, photo.height)
+        checked_size(*header_size)
+        palette_height = 0
+        gap = 0
+        if options.show_color_strip and context.palette is not None:
+            dimensions = get_palette_dimensions(photo, 7)
+            tile_width = (
+                dimensions["palette_width"]
+                if photo.width >= 7
+                else photo.width / context.palette.number_of_colors
+            )
+            palette_size = local_display_size(
+                context.palette.number_of_colors,
+                tile_width,
+                max(1, dimensions["palette_width"]),
+            )
+            checked_size(*palette_size)
+            palette_height = palette_size[1]
+            gap = get_proportions(photo.width, photo.height, 300)
+        size = (photo.width, photo.height + header_size[1] + palette_height + gap)
+    elif options.style == "card":
+        size = card_layout(photo.size)[0]
+    elif options.style == "overlay":
+        # Gradient and panel targets are subrectangles of this checked native
+        # frame, so their edges and areas cannot exceed the same budget.
+        _, gradient_size, _, panel_size, y = overlay_layout(photo.size)
+        if gradient_size[0] > photo.width or gradient_size[1] > photo.height:
+            raise AssertionError("Overlay gradient escaped the native frame")
+        if panel_size[0] > photo.width or panel_size[1] > photo.height or y < 0:
+            raise AssertionError("Overlay panel escaped the native frame")
+        size = photo.size
+    elif options.style == "film":
+        size = film_layout(photo.size)[0]
+    else:
+        raise ValueError("overlayStyle must be original, card, overlay, or film")
+
+    return checked_size(*size)
+
+
 def render_original(context, options):
     photo, metadata = context.photo, context.metadata
+    composition_size = metadata_composition_size(context, options)
     header = generate_metadata_image(
         metadata, photo.width, photo.height, context.title,
         background=options.background, foreground="#FAFAFA" if options.dark else (0, 0, 0),
@@ -226,6 +300,9 @@ def render_original(context, options):
         palette_image = local_display(context.palette, w=tile_width, h=max(1, dimensions["palette_width"]))
         gap = get_proportions(photo.width, photo.height, 300)
     height = photo.height + header.height + (palette_image.height + gap if palette_image is not None else 0)
+    checked_size(photo.width, height)
+    if (photo.width, height) != composition_size:
+        raise AssertionError("Original canvas plan did not match its rendered frames")
     result = Image.new("RGB", (photo.width, height), options.background)
     result.paste(header, (0, 0))
     # Preserve the legacy RGB composition exactly for the default appearance.
@@ -238,8 +315,9 @@ def render_original(context, options):
 def render_card(context, options):
     photo = context.photo
     scale = photo.width / 1200
-    pad, footer = max(1, round(48 * scale)), max(1, round(188 * scale))
-    result = Image.new("RGB", (photo.width + 2 * pad, photo.height + pad + footer), options.background)
+    raw_size, pad, _ = card_layout(photo.size)
+    size = checked_size(*raw_size)
+    result = Image.new("RGB", size, options.background)
     primary, secondary, muted, border = _colors(options)
     draw = ImageDraw.Draw(result)
     # The keyline sits outside the photo, preserving its complete rectangle.
@@ -264,21 +342,19 @@ def render_card(context, options):
 
 def render_overlay(context, options):
     photo = context.photo
+    metadata_composition_size(context, options)
     # Keep the complete HUD and vignette inside shallow/panoramic photographs.
-    scale = min(photo.width / 1200, photo.height / 260)
+    scale, gradient_size, margin, panel_size, y = overlay_layout(photo.size)
     result = _photo_rgb(photo, options.background)
-    gradient_height = min(photo.height, max(1, round(260 * scale)))
+    _, gradient_height = gradient_size
     gradient = Image.new("L", (1, gradient_height))
     gradient.putdata([round(255 * .82 * y / max(1, gradient_height - 1)) for y in range(gradient_height)])
-    result.paste((15, 20, 26), (0, photo.height - gradient_height, photo.width, photo.height), gradient.resize((photo.width, gradient_height)))
-    margin = max(0, round(36 * scale))
-    height = min(photo.height - margin, max(1, round(132 * scale)))
-    y = photo.height - height - margin
-    panel_width = max(1, photo.width - margin * 2)
-    panel = Image.new("RGBA", (panel_width, height))
+    result.paste((15, 20, 26), (0, photo.height - gradient_height, photo.width, photo.height), gradient.resize(gradient_size))
+    panel_size = checked_size(*panel_size)
+    panel = Image.new("RGBA", panel_size)
     panel_draw = ImageDraw.Draw(panel)
     panel_draw.rounded_rectangle(
-        (0, 0, panel_width - 1, height - 1),
+        (0, 0, panel_size[0] - 1, panel_size[1] - 1),
         radius=max(0, round(14 * scale)),
         fill=(20, 25, 32, 199) if options.dark else (248, 245, 238, 219),
         outline=(255, 255, 255, 36) if options.dark else (30, 37, 45, 38),
@@ -304,8 +380,9 @@ def render_overlay(context, options):
 def render_film(context, options):
     photo = context.photo
     scale = photo.width / 1200
-    side, top, bottom = (max(1, round(value * scale)) for value in (64, 56, 130))
-    result = Image.new("RGB", (photo.width + 2 * side, photo.height + top + bottom), options.background)
+    raw_size, side, top, _ = film_layout(photo.size)
+    size = checked_size(*raw_size)
+    result = Image.new("RGB", size, options.background)
     result.paste(_photo_rgb(photo, options.background), (side, top))
     draw = ImageDraw.Draw(result)
     primary, secondary, muted, _ = _colors(options)
@@ -333,10 +410,8 @@ def pad_to_ratio(image, ratio, background):
     width, height = ratio
     if width <= 0 or height <= 0:
         raise ValueError("Aspect ratio dimensions must be positive")
-    if image.width * height < image.height * width:
-        size = (math.ceil(image.height * width / height), image.height)
-    else:
-        size = (image.width, math.ceil(image.width * height / width))
+    size = ratio_canvas_size(image.size, ratio)
+    checked_size(*size)
     result = Image.new("RGB", size, background)
     result.paste(image, ((size[0] - image.width) // 2, (size[1] - image.height) // 2))
     return result

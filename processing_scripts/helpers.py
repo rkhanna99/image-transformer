@@ -10,6 +10,7 @@ from timezonefinder import TimezoneFinder
 from typing import Any
 from math import gcd
 from fractions import Fraction
+from processing_scripts.canvas_limits import checked_size
 
 # Helper Functions
 # --------------------------------------------------------------------
@@ -197,8 +198,9 @@ def adjust_line_font(
     initial_font_size = max(1, int(initial_font_size))
     min_font_size = min(max(1, min_font_size), initial_font_size)
 
-    # Initilaize an ImageDraw object
-    image = Image.new('RGB', (image_width, 100), color=(255, 255, 255))
+    # Text bounds do not depend on a backing surface large enough for the text.
+    checked_size(1, 1)
+    image = Image.new('RGB', (1, 1), color=(255, 255, 255))
     draw = ImageDraw.Draw(image)
 
     # Load the font
@@ -241,6 +243,17 @@ def adjust_line_font(
 
 
 # Helper function to create an image with metadata details and dimensions of orginal image (Optional Image name too)
+def metadata_header_size(img_width: int, img_height: int) -> tuple[int, int]:
+    """Return the exact header surface dimensions used by the renderer."""
+    height = max(1, img_height // 11 if img_width > img_height else img_height // 13)
+    return img_width, height
+
+
+def local_display_size(number_of_colors: int, w: float, h: float) -> tuple[int, int]:
+    """Return the exact integer surface size used by ``local_display``."""
+    return int(w * number_of_colors), int(h)
+
+
 def generate_metadata_image(
     metadata: dict[str, Any],
     img_width: int,
@@ -267,16 +280,17 @@ def generate_metadata_image(
         Image: A new PIL Image instance containing the metadata overlay, with text positioned 
                and formatted based on image orientation and size.
     """
-    # Create a new blank image
-    width, height = img_width, img_height
+    # Plan and check the exact integer header dimensions before allocating.
+    width, height = metadata_header_size(img_width, img_height)
+    checked_size(width, height)
 
     # Set our font and image sizes depending on whether we have a landscape or portrait picture this will be the initial size
     if img_width > img_height:
-        image = Image.new('RGB', (width, max(1, height // 11)), color=background)
+        image = Image.new('RGB', (width, height), color=background)
         larger_font_size = calculate_font_size(image, 0.30)
         smaller_font_size = calculate_font_size(image, 0.25)
     else:
-        image = Image.new('RGB', (width, max(1, height // 13)), color=background)
+        image = Image.new('RGB', (width, height), color=background)
         larger_font_size = calculate_font_size(image, 0.236)
         smaller_font_size = calculate_font_size(image, 0.197)
 
@@ -522,8 +536,8 @@ def local_display(self, w: float = 50.0, h: float = 50.0, save_to_file: bool = F
         extension (str): File extension.
     """
     # Cast width and height to int for image creation
-    img_width = int(w * self.number_of_colors)
-    img_height = int(h)
+    img_width, img_height = local_display_size(self.number_of_colors, w, h)
+    checked_size(img_width, img_height)
     
     img = Image.new("RGB", size=(img_width, img_height))
     arr = np.asarray(img).copy()
@@ -650,20 +664,33 @@ def best_aspect_ratios_for_padding(image_width, image_height):
 # Helper function that will be used to setup the padding for an image we want to create for a print
 def setup_print_padding(original_image: Image, stacked_image: Image, base_pad_value: int=400, desired_aspect_ratio: tuple[int, int]=None) -> tuple[int, int]:
     """Return symmetric padding that contains the composition at the target ratio."""
+    return setup_print_padding_for_size(
+        original_image.size, stacked_image.size, base_pad_value, desired_aspect_ratio
+    )
+
+
+def setup_print_padding_for_size(
+    original_size: tuple[int, int],
+    stacked_size: tuple[int, int],
+    base_pad_value: int = 400,
+    desired_aspect_ratio: tuple[int, int] = None,
+) -> tuple[int, int]:
+    """Plan print padding from image sizes without constructing a canvas."""
     base_pad_value = max(0, int(base_pad_value))
-    vertical_padding = get_proportions(original_image.width, original_image.height, base_pad_value)
-    target_width, target_height = desired_aspect_ratio or (original_image.width, original_image.height)
+    original_width, original_height = original_size
+    content_width, content_height = stacked_size
+    vertical_padding = get_proportions(original_width, original_height, base_pad_value)
+    target_width, target_height = desired_aspect_ratio or (original_width, original_height)
     if target_width <= 0 or target_height <= 0:
         raise ValueError("Aspect ratio dimensions must be positive")
     target_ratio = target_width / target_height
-    content_width = stacked_image.width
-    content_height = stacked_image.height + 2 * vertical_padding
-    if content_width / content_height < target_ratio:
-        target_canvas_width = math.ceil(content_height * target_ratio)
+    padded_content_height = content_height + 2 * vertical_padding
+    if content_width / padded_content_height < target_ratio:
+        target_canvas_width = math.ceil(padded_content_height * target_ratio)
         horizontal_padding = math.ceil((target_canvas_width - content_width) / 2)
     else:
         target_canvas_height = math.ceil(content_width / target_ratio)
-        vertical_padding = max(vertical_padding, math.ceil((target_canvas_height - stacked_image.height) / 2))
+        vertical_padding = max(vertical_padding, math.ceil((target_canvas_height - content_height) / 2))
         horizontal_padding = 0
     return (horizontal_padding, vertical_padding)
 
@@ -808,34 +835,42 @@ def create_simple_border(image: Image, target_aspect_ratio: tuple[int, int], bor
     Returns:
         Image: A new PIL Image instance with the added border and adjusted size.
     """
-    # Ensure that the image is in the correct orientation
+    # EXIF transposition can create an oriented frame, so reject oversized
+    # source dimensions before Pillow performs it.
+    checked_size(*image.size)
     image = ImageOps.exif_transpose(image)
 
     img_width, img_height = image.size
-    current_aspect_ratio = img_width / img_height
+    checked_size(img_width, img_height)
     target_aspect_ratio_value = target_aspect_ratio[0] / target_aspect_ratio[1]
 
-    # Step 1: Add constant uniform border first
+    # Plan both expansions and the final canvas before allocating either one.
     uniform_border_size = int(min(img_width, img_height) * (border_percentage / 100)) // 2
-    image = ImageOps.expand(image, border=uniform_border_size, fill="white")
-    img_width, img_height = image.size
+    first_width = img_width + 2 * uniform_border_size
+    first_height = img_height + 2 * uniform_border_size
+    checked_size(first_width, first_height)
 
-    # Step 2: Adjust aspect ratio by padding evenly
-    current_aspect_ratio = img_width / img_height
+    # Adjust aspect ratio by padding evenly, preserving Python's current round.
+    current_aspect_ratio = first_width / first_height
     if current_aspect_ratio > target_aspect_ratio_value:
         # Too wide → pad top/bottom equally
-        new_height = round(img_width / target_aspect_ratio_value)
-        padding_needed = new_height - img_height
+        new_height = round(first_width / target_aspect_ratio_value)
+        padding_needed = new_height - first_height
         padding = (0, padding_needed // 2, 0, padding_needed - (padding_needed // 2))
     elif current_aspect_ratio < target_aspect_ratio_value:
         # Too tall → pad left/right equally
-        new_width = round(img_height * target_aspect_ratio_value)
-        padding_needed = new_width - img_width
+        new_width = round(first_height * target_aspect_ratio_value)
+        padding_needed = new_width - first_width
         padding = (padding_needed // 2, 0, padding_needed - (padding_needed // 2), 0)
     else:
         # Already correct aspect ratio
         padding = (0, 0, 0, 0)
 
+    checked_size(
+        first_width + padding[0] + padding[2],
+        first_height + padding[1] + padding[3],
+    )
+    image = ImageOps.expand(image, border=uniform_border_size, fill="white")
     image = ImageOps.expand(image, border=padding, fill="white")
     return image
 
