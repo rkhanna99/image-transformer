@@ -49,14 +49,8 @@ export interface WorkspaceImage {
 
 export interface PreviewSourceResponse {
   source_id: string;
-  original_filename: string;
-  byte_size: number;
-  sha256: string;
   width: number;
   height: number;
-  format: string;
-  expires_at: string;
-  display_url: string;
 }
 
 export interface ResolvedLocation {
@@ -73,12 +67,12 @@ export interface PalettePreviewResponse {
 export type JobStatus = "queued" | "running" | "succeeded" | "failed";
 
 export interface JobOutput {
-  input_filename: string;
+  input_filename?: string;
   output_filename: string;
-  preview_filename: string;
-  client_image_id?: string;
-  metadata_options?: MetadataRenderOptions;
-  photo_title?: string;
+  preview_filename?: string;
+  client_image_id?: string | null;
+  metadata_options?: Partial<MetadataRenderOptions>;
+  photo_title?: string | null;
 }
 
 export interface PaletteSwatch {
