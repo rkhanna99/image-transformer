@@ -1,6 +1,6 @@
 import { lazy, Suspense, type DragEvent } from "react";
 import { Download, Upload, X } from "lucide-react";
-import { BorderLivePreview } from "../BorderLivePreview";
+import { BorderLivePreview, type BorderFallbackRequest } from "../BorderLivePreview";
 import type {
   PaletteSwatch,
   ProcessingJob,
@@ -45,7 +45,7 @@ interface PreviewCanvasProps {
   dark: boolean;
   onDrop: (event: DragEvent<HTMLDivElement>) => void;
   onChooseFiles: () => void;
-  onRequestSourceDisplay: (source: WorkspaceImage) => Promise<string | null>;
+  onRequestSourceDisplay: (request: BorderFallbackRequest) => Promise<string | null>;
   onDimensions: (sourceId: string, width: number, height: number) => void;
   onCompareOriginal: () => void;
   onOpenPrintView: () => void;
@@ -123,16 +123,9 @@ export function PreviewCanvas({
         !compareOriginal &&
         !hasCurrentBorderArtifact ? (
         <BorderLivePreview
-          src={selectedSource.previewUrl}
-          fallbackSrc={
-            selectedSource.previewSourceId
-              ? `/api/preview-sources/${encodeURIComponent(selectedSource.previewSourceId)}/display`
-              : undefined
-          }
-          onRequestFallback={() => onRequestSourceDisplay(selectedSource)}
-          name={selectedSource.name}
-          width={selectedSource.width}
-          height={selectedSource.height}
+          key={selectedSource.id}
+          source={selectedSource}
+          onRequestFallback={onRequestSourceDisplay}
           borderPercent={borderSize}
           ratio={borderRatio}
           onDimensions={(width, height) => onDimensions(selectedSource.id, width, height)}

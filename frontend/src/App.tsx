@@ -405,13 +405,46 @@ export default function App() {
         dark,
         onDrop: dropHandler,
         onChooseFiles: uploadClick,
-        onRequestSourceDisplay: async (source) => {
-          try {
-            const sourceId = await ensurePreviewSource(source);
-            return sourceId ? `/api/preview-sources/${encodeURIComponent(sourceId)}/display` : null;
-          } catch {
-            return null;
-          }
+        onRequestSourceDisplay: ({ source, forceRefresh, signal }) => {
+          const isCurrentSource = () =>
+            sourcesRef.current.some(
+              (item) => item.id === source.id && item.previewUrl === source.previewUrl,
+            );
+          if (signal.aborted || !isCurrentSource()) return Promise.resolve(null);
+          return new Promise((resolve) => {
+            let settled = false;
+            const finish = (url: string | null) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", abortRequest);
+              resolve(url);
+            };
+            const abortRequest = () => finish(null);
+            signal.addEventListener("abort", abortRequest, { once: true });
+            if (signal.aborted) {
+              abortRequest();
+              return;
+            }
+
+            previewScheduler.queue.schedule(
+              `border-display:${source.id}`,
+              0,
+              async (queueSignal) => {
+                if (signal.aborted || queueSignal.aborted || !isCurrentSource()) return null;
+                let sourceId: string | null;
+                try {
+                  sourceId = await ensurePreviewSource(source, forceRefresh);
+                } catch {
+                  return null;
+                }
+                if (signal.aborted || queueSignal.aborted || !sourceId || !isCurrentSource())
+                  return null;
+                return `/api/preview-sources/${encodeURIComponent(sourceId)}/display`;
+              },
+              finish,
+              () => finish(null),
+            );
+          });
         },
         onDimensions: (sourceId, width, height) =>
           setSources((items) =>
