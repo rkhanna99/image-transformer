@@ -6,18 +6,20 @@ import unittest
 from unittest.mock import patch
 from pathlib import Path
 
+import piexif
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
 from processing_scripts import image_transformer
 from processing_scripts.color_palette import Color, Palette
 from processing_scripts.helpers import (
-    adjust_line_font, generate_metadata_image, get_palette_dimensions, get_proportions,
+    adjust_line_font, generate_metadata_image, get_image_metadata, get_palette_dimensions, get_proportions,
     local_display, setup_print_padding, to_dms,
 )
 from processing_scripts.metadata_renderers import (
     MetadataRenderContext, MetadataRenderOptions, RENDERERS,
     fit_text, format_display_metadata, load_font, pad_to_ratio,
 )
+from services.image_upload_service import process_metadata_overlay_path
 
 
 def sample_metadata():
@@ -206,6 +208,55 @@ class MetadataRendererTests(unittest.TestCase):
             self.assertEqual(sparse[field], '')
         adjusted = format_display_metadata(self.context(metadata={'DateTimeOriginal': '09/18/2025 10:30:00'}), MetadataRenderOptions())
         self.assertEqual(adjusted['date'], '2025.09.18')
+
+    def test_fractional_exif_exposure_renders_once_direct_and_staged(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "synthetic.jpg"
+            exif = {
+                "0th": {},
+                "Exif": {piexif.ExifIFD.ExposureTime: (5, 8)},
+                "GPS": {},
+                "1st": {},
+                "thumbnail": None,
+            }
+            Image.new("RGB", (120, 80), "white").save(source, exif=piexif.dump(exif))
+            metadata = get_image_metadata(str(source))
+            self.assertEqual(metadata["ShutterSpeedValue"], "1/1.6")
+
+            captured_text = []
+            draw_text = ImageDraw.ImageDraw.text
+
+            def capture_text(draw, xy, text, *args, **kwargs):
+                captured_text.append(text)
+                return draw_text(draw, xy, text, *args, **kwargs)
+
+            original_options = MetadataRenderOptions(style="original", show_color_strip=False)
+            with patch.object(ImageDraw.ImageDraw, "text", new=capture_text):
+                image_transformer.process_image(
+                    str(source), photo_title="Synthetic", render_options=original_options,
+                )
+                direct_text = list(captured_text)
+                captured_text.clear()
+                process_metadata_overlay_path(
+                    str(source), "synthetic.jpg",
+                    {
+                        "latitude": "0", "longitude": "0", "photoName": "Synthetic",
+                        "aspectRatio": "Default", "overlayStyle": "original",
+                        "showColorStrip": False,
+                    },
+                    folder,
+                    prepared_metadata=metadata,
+                )
+                staged_text = list(captured_text)
+
+            self.assertEqual(direct_text.count("1/1.6s"), 1)
+            self.assertEqual(staged_text.count("1/1.6s"), 1)
+
+            modern = format_display_metadata(
+                self.context(metadata=metadata), MetadataRenderOptions(style="card"),
+            )
+            self.assertEqual(modern["exposure"], "1/1.6s")
+            self.assertEqual(modern["card_specs"], "1/1.6s")
 
     def test_text_fitting_uses_bundled_fonts_and_stays_inside_bounds(self):
         for family in ('sans', 'mono'):
