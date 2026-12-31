@@ -28,7 +28,6 @@ export default function App() {
   const [dark, setDark] = useState(false);
   const [printMode, setPrintMode] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
-  const [printCanvas, setPrintCanvas] = useState<HTMLCanvasElement | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const navigationRef = useRef<(targetTool: Tool) => void>(() => {});
   const workspace = useWorkspaceSources({ navigateRef: navigationRef });
@@ -187,6 +186,7 @@ export default function App() {
   });
   const navigate = useCallback((next: Tool | string, push = true) => {
     const path = next in TOOL_CATALOG ? TOOL_CATALOG[next as Tool].path : next;
+    setPrintMode(false);
     if (push && location.pathname !== path) history.pushState({}, "", path);
     setPathname(path);
     if (path.startsWith("/results/")) {
@@ -211,12 +211,10 @@ export default function App() {
   const toolKey = (targetTool: Tool, id: string) => `${targetTool}:${id}`;
   const selectedArtifact = selectedSource ? artifacts[toolKey(tool, selectedSource.id)] : undefined;
   const shownUrl = selectedArtifact?.job.preview_urls[selectedArtifact.index] || "";
-  const imageFor3d =
-    savedJob?.preview_urls[savedIndex] ||
-    (tool === "qrcode" ? currentQrPreview?.image_data_url || "" : shownUrl);
   useEffect(() => {
     const onPop = () => {
       const path = window.location.pathname;
+      setPrintMode(false);
       setPathname(path);
       setTool(toolForPath(path));
       setSavedJob(null);
@@ -232,6 +230,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (printMode) return;
       if (
         event.altKey ||
         event.ctrlKey ||
@@ -258,7 +257,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [savedJob, sources, selected]);
+  }, [printMode, savedJob, sources, selected]);
 
   const removeSource = (id: string) => {
     clearMetadataPreviewSource(id);
@@ -269,28 +268,6 @@ export default function App() {
       Object.fromEntries(Object.entries(previous).filter(([key]) => !key.endsWith(`:${id}`))),
     );
   };
-  useEffect(() => {
-    if (!imageFor3d) {
-      setPrintCanvas(null);
-      return;
-    }
-    let alive = true;
-    const image = new Image();
-    image.onload = () => {
-      if (!alive) return;
-      const canvas = document.createElement("canvas");
-      canvas.width = image.naturalWidth;
-      canvas.height = image.naturalHeight;
-      canvas.getContext("2d")?.drawImage(image, 0, 0);
-      setPrintCanvas(canvas);
-    };
-    image.onerror = () => setPrintCanvas(null);
-    image.src = imageFor3d;
-    return () => {
-      alive = false;
-    };
-  }, [imageFor3d]);
-
   const navigateTool = (next: Tool) => navigate(next);
   const saveBlob = (url: string, filename?: string) => {
     const anchor = document.createElement("a");
@@ -360,6 +337,21 @@ export default function App() {
                 ? shownUrl
                 : currentMetadataPreview
               : shownUrl);
+  const hasCurrentGeneratedArtifact =
+    (tool === "border" && currentBorderArtifact) ||
+    (tool === "palette" && currentPaletteArtifact) ||
+    (tool === "metadata" && currentMetadataArtifact);
+  const printUrl = isResults
+    ? savedJob?.status === "succeeded"
+      ? savedJob.preview_urls[savedIndex] || ""
+      : ""
+    : tool === "qrcode"
+      ? qrResult && !qrDirty && !qrStale
+        ? qrResult.image_data_url
+        : ""
+      : !compareOriginal && currentJob?.status === "succeeded" && hasCurrentGeneratedArtifact
+        ? shownUrl
+        : "";
   const uploadClick = () => fileInput.current?.click();
   const dropHandler = (event: React.DragEvent) => {
     event.preventDefault();
@@ -396,12 +388,9 @@ export default function App() {
         palettePreviewError,
         qrPreviewPending,
         qrPreviewError,
-        qrResult,
-        qrDirty,
-        qrStale,
         jobHasStaleOutputs,
         printMode,
-        printCanvas,
+        printUrl,
         dark,
         onDrop: dropHandler,
         onChooseFiles: uploadClick,

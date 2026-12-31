@@ -1,7 +1,13 @@
 -c constraints-runtime.txt
+fastapi>=0.170,<0.171
 flask
 werkzeug
 geopy
+itsdangerous
+jinja2
+pydantic>=2,<3
+python-multipart>=0.0.37,<0.1
+uvicorn>=0.58,<0.59
 certifi==2026.11.20
 cffi==1.17.1
 charset-normalizer==3.4.0

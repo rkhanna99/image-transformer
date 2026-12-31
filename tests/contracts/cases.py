@@ -116,14 +116,7 @@ ROUTE_CASES = (
 )
 
 GET_ROUTE_CASES = tuple(case for case in ROUTE_CASES if case.method == "GET")
-KNOWN_BASELINE_DELTAS = (
-    (
-        "GET",
-        "/static/uploads/jobs/<job_id>/<path:filename>/",
-        200,
-        "The current Flask path converter accepts a trailing separator; LUNA-06 records the safe-basename correction.",
-    ),
-)
+KNOWN_BASELINE_DELTAS = ()
 STATIC_UI_FILES = (
     ("/static/ui/favicon.png", "image/png"),
     ("/static/ui/assets/entry.js", "text/javascript"),

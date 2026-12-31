@@ -132,22 +132,11 @@ class HttpContractTests(unittest.TestCase):
 
         self.assertEqual(len(ROUTE_CASES), 25)
         self.assertEqual(len(expected), 24)
-        self.assertEqual(len(KNOWN_BASELINE_DELTAS), 1)
+        self.assertEqual(KNOWN_BASELINE_DELTAS, ())
         self.assertEqual(actual, expected)
         self.assertEqual(
             {case.method for case in ROUTE_CASES if case.path == "/palette"},
             {"GET", "POST"},
-        )
-        baseline_deltas = {
-            (method, path, status) for method, path, status, _reason in KNOWN_BASELINE_DELTAS
-        }
-        self.assertIn(
-            (
-                "GET",
-                "/static/uploads/jobs/<job_id>/<path:filename>/",
-                200,
-            ),
-            baseline_deltas,
         )
 
     def test_shell_health_static_ui_and_missing_build_contracts(self):
@@ -571,16 +560,11 @@ class HttpContractTests(unittest.TestCase):
             path = concrete(template[:-1]) + "/"
             with self.subTest(trailing_slash=method + " " + template):
                 response = self.client.request(method, path)
-                is_asset_path_converter = (
-                    method == "GET"
-                    and template == "/static/uploads/jobs/<job_id>/<path:filename>/"
-                )
-                expected_status = 200 if is_asset_path_converter else 404
-                self.assertEqual(response.status, expected_status)
+                self.assertEqual(response.status, 404)
                 self.assertFalse(300 <= response.status < 400)
                 self.assertIsNone(response.header("location"))
 
-        # The current path converter accepts the slash case listed in KNOWN_BASELINE_DELTAS.
+        # The checked artifact route rejects trailing separators while public UI files remain available.
         for path, _content_type in STATIC_UI_FILES:
             with self.subTest(head=path):
                 get_response = self.client.request("GET", path)

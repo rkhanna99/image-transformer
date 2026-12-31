@@ -13,6 +13,7 @@ static/uploads
 static/processed
 static/tmp
 data/jobs
+data/artifacts
 *.jpg
 *.jpeg
 *.png

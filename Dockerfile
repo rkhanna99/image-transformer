@@ -15,7 +15,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip check
 COPY . ./
 COPY --from=frontend-build /app/static/ui ./static/ui
-RUN mkdir -p data/jobs static/uploads/jobs fonts /home/appuser \
+RUN mkdir -p data/jobs data/artifacts/jobs fonts /home/appuser \
     && groupadd -r appuser && useradd -r -g appuser appuser \
     && chown -R appuser:appuser /app /home/appuser \
     && python -c "from PIL import ImageFont; font = ImageFont.truetype('fonts/timesbd.ttf', 14); assert font.getbbox('Font check')[2] > 0"

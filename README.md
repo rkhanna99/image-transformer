@@ -38,7 +38,9 @@ docker compose -f docker-compose.prod.yml up --build -d
 
 It builds the React assets in a Node 22 stage and serves them from the Python runtime with one Gunicorn worker and four request threads. One application replica is required by the current in-process job queue.
 
-On normal server shutdown, the app removes the per-job directories under `static/uploads/jobs` (or `TOOLKIT_UPLOAD_ROOT`). Download anything you want to keep before stopping the app. Development code reloads and Gunicorn worker recycling preserve downloads. The separate JSON records in `data/jobs` remain available on disk. The saved-result API and download links return HTTP 410 when a completed job's files have expired. A forced kill can leave artifacts for the next normal shutdown.
+Job records default to `data/jobs`. Generated files default to `data/artifacts/jobs`, outside the static tree. Set `TOOLKIT_UPLOAD_ROOT` to keep artifacts on a custom private root. Generic static serving is limited to `/static/ui/`. Saved image URLs keep their historical `/static/uploads/jobs/<job-id>/<filename>` form. The compatibility route serves only declared output or preview files from successful jobs. Download URLs accept declared outputs only, and ZIPs contain only the job's declared outputs.
+
+On normal server shutdown, the app removes per-job artifact directories under `data/artifacts/jobs` (or `TOOLKIT_UPLOAD_ROOT`). Download any results you want to keep before stopping the app. If you need saved links to keep working, take a protected snapshot first. Development code reloads and Gunicorn worker recycling preserve downloads. Job JSON records remain available on disk. Saved-result and download routes return HTTP 410 when artifacts have expired. A forced kill can leave artifacts for the next normal shutdown. Production Compose retains the existing upload volume and mounts it privately at `/app/data/artifacts`, with `TOOLKIT_UPLOAD_ROOT=/app/data/artifacts/jobs`. Existing deployments should read the [run-config migration instructions](run-config.md#existing-volume-change-and-rollback) before changing the mount.
 
 ## Processing API
 

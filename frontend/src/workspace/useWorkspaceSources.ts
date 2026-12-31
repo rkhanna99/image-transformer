@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { registerPreviewSource, releasePreviewSource, resolveAddress } from "../lib/toolkitApi";
 import type { AddressLookupState } from "../features/metadata/types";
 import type { MetadataDraft, ToolId, WorkspaceImage } from "../types/toolkit";
+import { WorkspaceSourceRemovedError } from "./stagedSources";
 
 const createId = () => crypto.randomUUID();
 
@@ -42,6 +43,7 @@ export function useWorkspaceSources({ navigateRef }: UseWorkspaceSourcesOptions)
     >(),
   );
   const previewSourceRegistrations = useRef(new Map<string, Promise<string | null>>());
+  const previewSourceRegistrationChain = useRef<Promise<void>>(Promise.resolve());
   const previewSourceUseCounts = useRef(new Map<string, number>());
 
   const ingest = useCallback((files: FileList | File[], targetTool?: ToolId) => {
@@ -226,18 +228,28 @@ export function useWorkspaceSources({ navigateRef }: UseWorkspaceSourcesOptions)
 
   const ensurePreviewSource = useCallback(
     async (candidate: WorkspaceImage, force = false): Promise<string | null> => {
-      const currentSource = sourcesRef.current.find((item) => item.id === candidate.id);
-      if (!force && currentSource?.previewSourceId) return currentSource.previewSourceId;
       const inFlight = previewSourceRegistrations.current.get(candidate.id);
       if (inFlight) return inFlight;
-      const registration = registerPreviewSource(candidate.file)
-        .then((result) => {
+      const currentSource = sourcesRef.current.find((item) => item.id === candidate.id);
+      if (!force && currentSource?.previewSourceId) return currentSource.previewSourceId;
+      if (!currentSource) throw new WorkspaceSourceRemovedError();
+      const registration = previewSourceRegistrationChain.current
+        .then(async () => {
+          const latest = sourcesRef.current.find((item) => item.id === candidate.id);
+          if (!latest) throw new WorkspaceSourceRemovedError();
+          if (!force && latest.previewSourceId) return latest.previewSourceId;
+
+          const result = await registerPreviewSource(latest.file).catch((error: unknown) => {
+            if (!mountedRef.current || !sourcesRef.current.some((item) => item.id === candidate.id))
+              throw new WorkspaceSourceRemovedError();
+            throw error;
+          });
           if (!mountedRef.current || !sourcesRef.current.some((item) => item.id === candidate.id)) {
             void releasePreviewSource(result.source_id).catch(() => {});
-            return null;
+            throw new WorkspaceSourceRemovedError();
           }
-          setSources((previous) =>
-            previous.map((item) =>
+          const updateSource = (items: WorkspaceImage[]) =>
+            items.map((item) =>
               item.id === candidate.id
                 ? {
                     ...item,
@@ -246,13 +258,20 @@ export function useWorkspaceSources({ navigateRef }: UseWorkspaceSourcesOptions)
                     height: result.height,
                   }
                 : item,
-            ),
-          );
+            );
+          sourcesRef.current = updateSource(sourcesRef.current);
+          setSources(updateSource);
           return result.source_id;
-        })
-        .finally(() => previewSourceRegistrations.current.delete(candidate.id));
-      previewSourceRegistrations.current.set(candidate.id, registration);
-      return registration;
+        });
+      const trackedRegistration = registration.finally(() =>
+        previewSourceRegistrations.current.delete(candidate.id),
+      );
+      previewSourceRegistrations.current.set(candidate.id, trackedRegistration);
+      previewSourceRegistrationChain.current = trackedRegistration.then(
+        () => undefined,
+        () => undefined,
+      );
+      return trackedRegistration;
     },
     [],
   );
