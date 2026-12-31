@@ -5,6 +5,8 @@ import math
 
 from flask import Blueprint, jsonify, request
 
+from services.job_errors import location_error_message
+
 
 logger = logging.getLogger("image_transformer.app")
 
@@ -31,9 +33,12 @@ def create_location_blueprint(runtime):
                 raise ValueError("The address returned an invalid longitude.")
             return jsonify({"latitude": latitude, "longitude": longitude})
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
-        except Exception:
-            logger.exception("Address lookup failed")
+            return jsonify({"error": location_error_message(exc)}), 400
+        except Exception as exc:
+            logger.error(
+                "Address lookup failed event=location_lookup_failed error_class=%s",
+                type(exc).__name__,
+            )
             return jsonify({
                 "error": "Could not look up this address. Check your connection and try again."
             }), 502

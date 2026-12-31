@@ -1,6 +1,6 @@
 """Metadata and border job submission, status, and download routes."""
 
-from flask import Blueprint, jsonify, redirect, request, send_file, send_from_directory, url_for
+from flask import Blueprint, jsonify, redirect, request, send_file, url_for
 
 from models.commands import (
     parse_batch_metadata_payload,
@@ -9,6 +9,7 @@ from models.commands import (
 )
 from routers.presenters import serialize_job
 from routers.workspace import preview_workspace_id
+from services.image_intake import ImageIntakeInvalid, ImageIntakeTooLarge
 from services.job_results import JobArtifactsExpired, JobNotFound
 from services.preview_source_store import PreviewSourceNotFound
 
@@ -21,15 +22,25 @@ _EXPIRED_ARTIFACTS_MESSAGE = (
 def create_jobs_blueprint(runtime):
     jobs = Blueprint("jobs", __name__)
 
+    def reject_extra_files(allowed_name):
+        return any(name != allowed_name for name in request.files.keys())
+
+    def intake_error(exc):
+        status = 413 if isinstance(exc, ImageIntakeTooLarge) else 400
+        return jsonify({"error": str(exc)}), status
+
     @jobs.post("/process-image")
     def process_image():
         try:
             payload = parse_single_metadata_payload(request.form)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
-        upload = request.files.get("image")
+        image_parts = request.files.getlist("image")
+        if reject_extra_files("image") or len(image_parts) > 1:
+            return jsonify({"error": "Provide one image file for this request."}), 400
+        upload = image_parts[0] if image_parts else None
         if upload is not None and not upload.filename:
-            upload = None
+            return jsonify({"error": "Select a valid image file."}), 400
         try:
             job = runtime.job_submission.submit_single_metadata(
                 payload,
@@ -38,12 +49,16 @@ def create_jobs_blueprint(runtime):
             )
         except PreviewSourceNotFound as exc:
             return jsonify({"error": str(exc)}), 404
+        except (ImageIntakeInvalid, ImageIntakeTooLarge) as exc:
+            return intake_error(exc)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(serialize_job(job)), 202
 
     @jobs.post("/process-images")
     def process_images():
+        if reject_extra_files("images"):
+            return jsonify({"error": "Use the images field for uploaded files."}), 400
         received_files = request.files.getlist("images")
         if any(not file.filename for file in received_files):
             return jsonify({"error": "Select a valid file for every image"}), 400
@@ -62,10 +77,14 @@ def create_jobs_blueprint(runtime):
             )
         except PreviewSourceNotFound as exc:
             return jsonify({"error": str(exc)}), 404
+        except (ImageIntakeInvalid, ImageIntakeTooLarge) as exc:
+            return intake_error(exc)
         return jsonify(serialize_job(job)), 202
 
     @jobs.post("/white-border")
     def white_border():
+        if reject_extra_files("images"):
+            return jsonify({"error": "Use the images field for uploaded files."}), 400
         uploads = request.files.getlist("images")
         if any(not file.filename for file in uploads):
             return jsonify({"error": "Select a valid file for every image"}), 400
@@ -83,6 +102,8 @@ def create_jobs_blueprint(runtime):
             )
         except PreviewSourceNotFound as exc:
             return jsonify({"error": str(exc)}), 404
+        except (ImageIntakeInvalid, ImageIntakeTooLarge) as exc:
+            return intake_error(exc)
         except ValueError as exc:
             return jsonify({"error": str(exc)}), 400
         return jsonify(serialize_job(job)), 202
@@ -101,15 +122,14 @@ def create_jobs_blueprint(runtime):
     def download_file(job_id: str, filename: str):
         try:
             job = runtime.job_results.for_download(job_id)
+            if job is None:
+                return redirect(url_for("pages.home"))
+            artifact = runtime.job_results.artifact_path(job, filename, role="output")
         except JobArtifactsExpired:
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
-        if job is None:
-            return redirect(url_for("pages.home"))
-        return send_from_directory(
-            str(runtime.upload_root / job_id),
-            filename,
-            as_attachment=True,
-        )
+        if artifact is None:
+            return jsonify({"error": "Result not found"}), 404
+        return send_file(artifact, as_attachment=True)
 
     @jobs.get("/download-all/<job_id>")
     def download_all_files(job_id: str):
@@ -119,9 +139,12 @@ def create_jobs_blueprint(runtime):
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
         if job is None:
             return redirect(url_for("pages.home"))
-        if not job.get("outputs", []):
+        if job.get("status") != "succeeded" or not job.get("outputs", []):
             return redirect(url_for("pages.results_page", job_id=job_id))
-        archive = runtime.job_results.archive(job_id, job)
+        try:
+            archive = runtime.job_results.archive(job_id, job)
+        except JobArtifactsExpired:
+            return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
         return send_file(
             archive,
             mimetype="application/zip",

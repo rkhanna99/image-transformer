@@ -1,6 +1,7 @@
-import { lazy, Suspense, type DragEvent } from "react";
-import { Download, Upload, X } from "lucide-react";
-import { BorderLivePreview } from "../BorderLivePreview";
+import { useCallback, useEffect, useRef, type DragEvent } from "react";
+import { Download, Upload } from "lucide-react";
+import { BorderLivePreview, type BorderFallbackRequest } from "../BorderLivePreview";
+import { PrintDialog } from "./PrintDialog";
 import type {
   PaletteSwatch,
   ProcessingJob,
@@ -8,10 +9,6 @@ import type {
   ToolId,
   WorkspaceImage,
 } from "../../types/toolkit";
-
-const ThreeToolInspector = lazy(() =>
-  import("../ThreeToolInspector").then((module) => ({ default: module.ThreeToolInspector })),
-);
 
 interface PreviewCanvasProps {
   tool: ToolId;
@@ -36,16 +33,13 @@ interface PreviewCanvasProps {
   palettePreviewError: string;
   qrPreviewPending: boolean;
   qrPreviewError: string;
-  qrResult: QrCodeResult | null;
-  qrDirty: boolean;
-  qrStale: boolean;
   jobHasStaleOutputs: boolean;
   printMode: boolean;
-  printCanvas: HTMLCanvasElement | null;
+  printUrl: string;
   dark: boolean;
   onDrop: (event: DragEvent<HTMLDivElement>) => void;
   onChooseFiles: () => void;
-  onRequestSourceDisplay: (source: WorkspaceImage) => Promise<string | null>;
+  onRequestSourceDisplay: (request: BorderFallbackRequest) => Promise<string | null>;
   onDimensions: (sourceId: string, width: number, height: number) => void;
   onCompareOriginal: () => void;
   onOpenPrintView: () => void;
@@ -61,7 +55,6 @@ export function PreviewCanvas({
   savedError,
   savedJob,
   currentJob,
-  currentQrPreview,
   selectedSource,
   selectedArtifactStatus,
   currentPreview,
@@ -77,12 +70,9 @@ export function PreviewCanvas({
   palettePreviewError,
   qrPreviewPending,
   qrPreviewError,
-  qrResult,
-  qrDirty,
-  qrStale,
   jobHasStaleOutputs,
   printMode,
-  printCanvas,
+  printUrl,
   dark,
   onDrop,
   onChooseFiles,
@@ -94,8 +84,37 @@ export function PreviewCanvas({
   onDownloadZip,
   onRetryStatus,
 }: PreviewCanvasProps) {
+  const previewPanelRef = useRef<HTMLDivElement>(null);
+  const printButtonRef = useRef<HTMLButtonElement>(null);
+  const focusRestoreTicketRef = useRef(0);
+  const closePrintView = useCallback(() => {
+    const ticket = ++focusRestoreTicketRef.current;
+    onClosePrintView();
+    window.requestAnimationFrame(() => {
+      if (
+        ticket !== focusRestoreTicketRef.current ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')
+      )
+        return;
+      const target = printButtonRef.current?.isConnected
+        ? printButtonRef.current
+        : previewPanelRef.current;
+      target?.focus();
+    });
+  }, [onClosePrintView]);
+
+  useEffect(() => {
+    if (printMode && !printUrl) closePrintView();
+  }, [closePrintView, printMode, printUrl]);
+
   return (
-    <div className="preview-panel" onDrop={onDrop} onDragOver={(event) => event.preventDefault()}>
+    <div
+      ref={previewPanelRef}
+      className="preview-panel"
+      tabIndex={-1}
+      onDrop={onDrop}
+      onDragOver={(event) => event.preventDefault()}
+    >
       {isResults && savedLoading ? (
         <div className="placeholder">
           <span className="animate-pulse">Loading saved job…</span>
@@ -123,16 +142,9 @@ export function PreviewCanvas({
         !compareOriginal &&
         !hasCurrentBorderArtifact ? (
         <BorderLivePreview
-          src={selectedSource.previewUrl}
-          fallbackSrc={
-            selectedSource.previewSourceId
-              ? `/api/preview-sources/${encodeURIComponent(selectedSource.previewSourceId)}/display`
-              : undefined
-          }
-          onRequestFallback={() => onRequestSourceDisplay(selectedSource)}
-          name={selectedSource.name}
-          width={selectedSource.width}
-          height={selectedSource.height}
+          key={selectedSource.id}
+          source={selectedSource}
+          onRequestFallback={onRequestSourceDisplay}
           borderPercent={borderSize}
           ratio={borderRatio}
           onDimensions={(width, height) => onDimensions(selectedSource.id, width, height)}
@@ -231,12 +243,16 @@ export function PreviewCanvas({
             {compareOriginal ? "Show generated" : "Compare original"}
           </button>
         )}
-        {(currentJob?.status === "succeeded" ||
-          (tool === "qrcode" && !!qrResult && !qrDirty && !qrStale)) && (
+        {printUrl && (
           <button
+            ref={printButtonRef}
             className="icon-button bg-[var(--bg-surface)]"
             title="3D print view"
-            onClick={onOpenPrintView}
+            aria-label="Open 3D print view"
+            onClick={() => {
+              focusRestoreTicketRef.current += 1;
+              onOpenPrintView();
+            }}
           >
             3D
           </button>
@@ -257,24 +273,8 @@ export function PreviewCanvas({
           </button>
         )}
       </div>
-      {printMode && (
-        <div className="fixed inset-0 z-50 bg-black/80 p-4">
-          <button
-            className="absolute right-5 top-5 z-10 rounded-full bg-white p-3 text-black"
-            onClick={onClosePrintView}
-          >
-            <X />
-          </button>
-          <Suspense
-            fallback={
-              <div className="flex h-full items-center justify-center text-white">
-                Loading print preview…
-              </div>
-            }
-          >
-            <ThreeToolInspector sourceCanvas={printCanvas} renderVersion={0} isDark={dark} />
-          </Suspense>
-        </div>
+      {printMode && printUrl && (
+        <PrintDialog key={printUrl} sourceUrl={printUrl} isDark={dark} onClose={closePrintView} />
       )}
     </div>
   );

@@ -61,6 +61,7 @@ export function MetadataSettingsPanel({
               data-testid="metadata-address"
               className="field"
               placeholder="Address or place name"
+              aria-describedby="metadata-location-help"
               value={selectedSource.metadataDraft.address}
               onChange={(event) => onDraftChange("address", event.target.value)}
               onBlur={() => onCommitAddress(selectedSource)}
@@ -71,8 +72,9 @@ export function MetadataSettingsPanel({
                 }
               }}
             />
-            <span className="mt-1 block text-xs text-[var(--fg-muted)]">
-              Leave the field or press Enter to look up coordinates.
+            <span id="metadata-location-help" className="mt-1 block text-xs text-[var(--fg-secondary)]">
+              Leaving this field or pressing Enter sends the address to the server for lookup with
+              Nominatim. Enter both latitude and longitude to skip the lookup.
             </span>
             {addressLookup?.sourceId === selectedSource.id &&
               addressLookup.address === selectedSource.metadataDraft.address.trim() && (

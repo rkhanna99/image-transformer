@@ -1,2 +1,6 @@
+# Starlette 1.11's TestClient uses the separately versioned HTTPX 2 client.
+httpcore2==2.18.4
+httpx2==2.18.4
+truststore==0.10.5
 # Optional test tooling for decoding the final QR artifact in end-to-end checks.
 opencv-python-headless>=4.11,<4.12

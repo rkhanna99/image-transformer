@@ -1,0 +1,52 @@
+{
+  "orientation_6_rgb": {
+    "raw_size": [640, 481],
+    "oriented_size": [481, 640],
+    "oriented_corner_rgb": [
+      [15, 50, 230],
+      [233, 10, 20],
+      [240, 210, 20],
+      [10, 220, 30]
+    ],
+    "border_size": [608, 760],
+    "border_photo_origin": [63, 60],
+    "original_size": [575, 763],
+    "original_photo_origin": [47, 86],
+    "original_text_safe_bounds": [47, 37, 528, 86],
+    "card_size": [519, 734],
+    "card_photo_origin": [19, 19],
+    "card_theme_background_rgb": [[255, 255, 255], [13, 13, 16]],
+    "card_gps_safe_bounds": [18, 699, 140, 708],
+    "card_gps_min_text_width": 100
+  },
+  "alpha_palette": {
+    "input_size": [100, 100],
+    "rgba_group_and_count": [
+      [255, 0, 0, 255, 4000],
+      [0, 0, 255, 255, 4000],
+      [0, 255, 0, 1, 1000],
+      [255, 0, 255, 0, 1000]
+    ],
+    "expected_rgb_fraction": [
+      [0, 0, 255, 4, 9],
+      [255, 0, 0, 4, 9],
+      [0, 255, 0, 1, 9]
+    ],
+    "tile_size": [200, 200],
+    "tile_centers": [[100, 100], [300, 100], [500, 100]],
+    "output_size": [600, 200]
+  },
+  "qr_geometry": {
+    "module_size_px": 16,
+    "quiet_zone_modules": 4,
+    "module_count": 29,
+    "dimension_px": 592,
+    "quiet_zone_px": 64,
+    "first_finder_module_center": [72, 72]
+  },
+  "known_be_02_29_percent_square_discrepancy": {
+    "source_size": [200, 200],
+    "border_percent": 29,
+    "current_output_size": [256, 256]
+  }
+}

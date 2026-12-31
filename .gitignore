@@ -89,7 +89,10 @@ build/
 # =========================
 *.bak
 *.tmp
+# Job records are local runtime state. Keep synthetic examples under tests/fixtures/.
+# Checking out this untracking change can remove them elsewhere. Preserve local copies first.
 data/jobs
+data/artifacts/
 
 # Built UI and frontend dependencies
 /static/ui/

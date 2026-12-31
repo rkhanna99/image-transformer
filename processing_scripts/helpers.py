@@ -4,14 +4,27 @@ from geopy.exc import GeocoderServiceError, GeocoderTimedOut
 import logging
 from PIL import Image, ImageOps, ExifTags, ImageDraw, ImageFont
 from PIL.ExifTags import TAGS, GPSTAGS
-from Pylette import extract_colors
-from Pylette import Palette
 from datetime import datetime
 from functools import lru_cache
 from timezonefinder import TimezoneFinder
 from typing import Any
 from math import gcd
 from fractions import Fraction
+from processing_scripts.canvas_limits import checked_size
+
+_STANDARD_SHUTTER_SPEED_LABELS = (
+    "1/8000", "1/6400", "1/5000", "1/4000", "1/3200", "1/2500",
+    "1/2000", "1/1600", "1/1250", "1/1000", "1/800", "1/640",
+    "1/500", "1/400", "1/320", "1/250", "1/200", "1/160", "1/125",
+    "1/100", "1/80", "1/60", "1/50", "1/40", "1/30", "1/25", "1/20",
+    "1/15", "1/13", "1/10", "1/8", "1/6", "1/5", "1/4", "1/3",
+    "1/2.5", "1/2", "1/1.6", "1/1.3", "1", "1.3", "1.6", "2", "2.5",
+    "3", "4", "5", "6", "8", "10", "13", "15", "20", "25", "30",
+)
+_STANDARD_SHUTTER_SPEEDS = tuple(
+    (1 / float(label[2:]) if label.startswith("1/") else float(label), label)
+    for label in _STANDARD_SHUTTER_SPEED_LABELS
+)
 
 # Helper Functions
 # --------------------------------------------------------------------
@@ -104,40 +117,21 @@ def get_image_metadata(image_path, latitude: float = None, longitude: float = No
 # Helper function that will get the shutter speed in the correct format given the 'ShutterSpeedValue' from the metadata
 def format_shutter_speed(ExposureTime: float) -> str:
     """
-    Formats the exposure time to the closest standard shutter speed value, returning it as a string.
+    Formats the exposure time to the closest standard shutter speed label.
 
     Parameters:
         ExposureTime (float): The exposure time from the metadata, in seconds.
 
     Returns:
-        str: The formatted shutter speed as a string, either as a whole number for values above 1 
-             second or as a fraction (e.g., "1/60") for values below 1 second.
+        str: A unitless label such as "1.6", "2.5", or "1/125".
     """
-    # Prevent any devaition from standard shutter speed values
-    standard_shutter_speeds = [
-        1/8000, 1/6400, 1/5000, 1/4000, 1/3200, 1/2500, 1/2000, 1/1600,
-        1/1250, 1/1000, 1/800, 1/640, 1/500, 1/400, 1/320, 1/250,
-        1/200, 1/160, 1/125, 1/100, 1/80, 1/60, 1/50, 1/40,
-        1/30, 1/25, 1/20, 1/15, 1/13, 1/10, 1/8, 1/6, 1/5,
-        1/4, 1/3, 1/2.5, 1/2, 1/1.6, 1/1.3, 1, 1.3, 1.6, 2,
-        2.5, 3, 4, 5, 6, 8, 10, 13, 15, 20, 25, 30
-    ]
-
     try:
         exposure_time = float(ExposureTime)
-    except (TypeError, ValueError, ZeroDivisionError):
+    except (TypeError, ValueError, ZeroDivisionError, OverflowError):
         return ""
     if not math.isfinite(exposure_time) or exposure_time <= 0:
         return ""
-    closest_shutter_speed = min(standard_shutter_speeds, key=lambda x: abs(x - exposure_time))
-
-    # Format as a fraction if possible
-    if closest_shutter_speed >= 1:
-        rounded_speed = f"{int(closest_shutter_speed)}"
-    else:
-        rounded_speed = f"1/{int(1 / closest_shutter_speed)}"
-    
-    return rounded_speed
+    return min(_STANDARD_SHUTTER_SPEEDS, key=lambda speed: abs(speed[0] - exposure_time))[1]
 
 
 @lru_cache(maxsize=1)
@@ -172,21 +166,17 @@ def change_timezone(coordinates: tuple[float, float],  metadata: dict[str, Any])
     tf = _timezone_finder()
     timezone_str = tf.timezone_at(lat=coordinates[0], lng=coordinates[1])
     if not timezone_str:
-        print("Could not determine the timezone for the given coordinates")
         return metadata['DateTimeOriginal']
     
     # Adjust the timezone
     local_timezone = pytz.timezone(timezone_str)
     local_datetime = original_datetime_est.astimezone(local_timezone)
     formatted_local_datetime = local_datetime.strftime("%m/%d/%Y %H:%M:%S")
-    print(f"Adjusted DateTime: {formatted_local_datetime}")
-
     return formatted_local_datetime
 
 # Helper function to dynamically determine the font size given an image
 def calculate_font_size(image, scale_factor):
     font_size = int(min(image.size) * scale_factor)
-    print(font_size)
     return font_size
 
 # Helper function that will make adjustments to the font size if we detect any overlapping text (Compare by line)
@@ -203,17 +193,16 @@ def adjust_line_font(
     initial_font_size = max(1, int(initial_font_size))
     min_font_size = min(max(1, min_font_size), initial_font_size)
 
-    # Initilaize an ImageDraw object
-    image = Image.new('RGB', (image_width, 100), color=(255, 255, 255))
+    # Text bounds do not depend on a backing surface large enough for the text.
+    checked_size(1, 1)
+    image = Image.new('RGB', (1, 1), color=(255, 255, 255))
     draw = ImageDraw.Draw(image)
 
     # Load the font
     try:
         font = ImageFont.truetype(font_path, initial_font_size)
         custom_font_loaded = True
-        print("Successfully loaded desired font for adjustment")
     except IOError:
-        print("Failed to load desired font, using default font")
         font = ImageFont.load_default()
         custom_font_loaded = False
     
@@ -224,7 +213,6 @@ def adjust_line_font(
 
         if left_end_x + gap < right_start_x:
             # No overlap, return the current font size
-            print(f"No overlap detected with font size: {initial_font_size}")
             new_font_size = max(1, int(getattr(font, "size", initial_font_size) or initial_font_size))
             break
 
@@ -242,7 +230,6 @@ def adjust_line_font(
                 custom_font_loaded = False
         else:
             # If we reach the minimum font size, break the loop
-            print(f"Reached minimum font size: {min_font_size}")
             new_font_size = min_font_size
             break
 
@@ -251,6 +238,17 @@ def adjust_line_font(
 
 
 # Helper function to create an image with metadata details and dimensions of orginal image (Optional Image name too)
+def metadata_header_size(img_width: int, img_height: int) -> tuple[int, int]:
+    """Return the exact header surface dimensions used by the renderer."""
+    height = max(1, img_height // 11 if img_width > img_height else img_height // 13)
+    return img_width, height
+
+
+def local_display_size(number_of_colors: int, w: float, h: float) -> tuple[int, int]:
+    """Return the exact integer surface size used by ``local_display``."""
+    return int(w * number_of_colors), int(h)
+
+
 def generate_metadata_image(
     metadata: dict[str, Any],
     img_width: int,
@@ -277,16 +275,17 @@ def generate_metadata_image(
         Image: A new PIL Image instance containing the metadata overlay, with text positioned 
                and formatted based on image orientation and size.
     """
-    # Create a new blank image
-    width, height = img_width, img_height
+    # Plan and check the exact integer header dimensions before allocating.
+    width, height = metadata_header_size(img_width, img_height)
+    checked_size(width, height)
 
     # Set our font and image sizes depending on whether we have a landscape or portrait picture this will be the initial size
     if img_width > img_height:
-        image = Image.new('RGB', (width, max(1, height // 11)), color=background)
+        image = Image.new('RGB', (width, height), color=background)
         larger_font_size = calculate_font_size(image, 0.30)
         smaller_font_size = calculate_font_size(image, 0.25)
     else:
-        image = Image.new('RGB', (width, max(1, height // 13)), color=background)
+        image = Image.new('RGB', (width, height), color=background)
         larger_font_size = calculate_font_size(image, 0.236)
         smaller_font_size = calculate_font_size(image, 0.197)
 
@@ -297,11 +296,9 @@ def generate_metadata_image(
         font_root = os.path.join(os.path.dirname(__file__), "..", "fonts")
         font_bold = ImageFont.truetype(os.path.join(font_root, "timesbd.ttf"), max(1, larger_font_size))
         font_regular = ImageFont.truetype(os.path.join(font_root, "times.ttf"), max(1, smaller_font_size))
-        print("Successfully loaded desired font")
     except (OSError, ValueError):
         font_bold = ImageFont.load_default()
         font_regular = ImageFont.load_default()
-        print("Loaded default font")
 
     camera_parts = [str(metadata[key]).strip() for key in ("Make", "Model") if metadata.get(key)]
     camera = " ".join(camera_parts)
@@ -324,11 +321,6 @@ def generate_metadata_image(
     second_line_left = " ".join(lens_parts) if lens_parts else camera
     second_line_right = str(metadata.get("DateTimeOriginal") or "")
 
-    print("first_line_left: ", first_line_left)
-    print("first_line_right: ", first_line_right)
-    print("second_line_left: ", second_line_left)
-    print("second_line_right: ", second_line_right)
-
     # Check if we need to adjust the font size based on the text length of the first line
     first_line_left = first_line_left or "Photo metadata"
     font_path = os.path.join(os.path.dirname(__file__), "..", "fonts", "timesbd.ttf")
@@ -341,7 +333,6 @@ def generate_metadata_image(
         min_font_size,
     )
     if adjusted_font_size != larger_font_size:
-        print(f"Adjusted font size from {larger_font_size} to {adjusted_font_size} with scale factor {scale_factor}")
         # Recalculate the font sizes based on the new adjusted font size
         larger_font_size = adjusted_font_size
         smaller_font_size = int(smaller_font_size * scale_factor)
@@ -399,7 +390,6 @@ def get_aspect_ratio(img: Image) -> tuple[int, int]:
     # Divide width and height to get the simplified ratio
     aspect_ratio = (width // ratio_gcd, height // ratio_gcd)
 
-    print(f"Aspect ratio: {aspect_ratio}")
     return aspect_ratio
 
 # Helper method to calculate the padding(border), assume that the target padding is for the longer side
@@ -480,7 +470,6 @@ def get_proportions(image_width: int, image_height: int, reference_value: int) -
 
     border_size = int(reference_border_size * proportion)
 
-    print(border_size)
     return border_size
 
 
@@ -494,10 +483,8 @@ def save_palette() -> bool:
               `False` if the file already exists.
     """
     if os.path.isfile("./color_palette.jpg"):
-        print("The file exists don't need to save")
         return False
     else:
-        print("The file doesn't exist so we can save")
         return True
     
 # Helper function get image dimensions
@@ -531,7 +518,7 @@ def get_palette_dimensions(img, num_colors):
     palette_height = (10 / 100) * img_dimensions["img_height"]
     return {"palette_width": palette_width, "palette_height": palette_height}
 
-# Helper function that will override the Pylette display function
+# Render an application palette as square color tiles.
 def local_display(self, w: float = 50.0, h: float = 50.0, save_to_file: bool = False, filename: str = "color_palette", extension: str = "jpg",) -> Image:
     """
     Displays the color palette as an image, with an option for saving the image.
@@ -544,8 +531,8 @@ def local_display(self, w: float = 50.0, h: float = 50.0, save_to_file: bool = F
         extension (str): File extension.
     """
     # Cast width and height to int for image creation
-    img_width = int(w * self.number_of_colors)
-    img_height = int(h)
+    img_width, img_height = local_display_size(self.number_of_colors, w, h)
+    checked_size(img_width, img_height)
     
     img = Image.new("RGB", size=(img_width, img_height))
     arr = np.asarray(img).copy()
@@ -559,7 +546,6 @@ def local_display(self, w: float = 50.0, h: float = 50.0, save_to_file: bool = F
 
     # Display the Palette only if it doesn't exist
     # if save_palette() == True:
-    #     print("Showing palette since it is newly generated")
     #     img.show()
 
     if save_to_file:
@@ -585,11 +571,8 @@ def save_image(image_to_save: Image, original_image_path: str, destination_folde
     """
     base_name = os.path.basename(original_image_path).split(".")[0] + "_IT"
     new_file_name = base_name + ".jpg"
-    print(new_file_name)
 
     new_path = os.path.join(destination_folder, new_file_name)
-
-    print(new_path)
 
     # Check if the file exists already, if it does then we give the user the option to save it again
     if os.path.exists(new_path):
@@ -603,17 +586,14 @@ def save_image(image_to_save: Image, original_image_path: str, destination_folde
                 new_path = os.path.join(destination_folder, new_file_name)
                 counter += 1
             # Save the image utilizing the counter
-            print(f"Saving the image as {new_file_name}")
             image_to_save.save(new_path, quality=100, optimize=True, progressive=True)
         # Replace the current version
         elif user_input == "r":
-            print(f"Replacing the existing image at {new_file_name}")
             image_to_save.save(new_path, quality=100, optimize=True, progressive=True)
         # Don't save the file
         else:
-            print("Not saving the image as it already exists")
+            return
     else:
-        print("Saving the image since it doesn't exist")
         image_to_save.save(new_path, quality=100, optimize=True, progressive=True)
 
 
@@ -679,20 +659,33 @@ def best_aspect_ratios_for_padding(image_width, image_height):
 # Helper function that will be used to setup the padding for an image we want to create for a print
 def setup_print_padding(original_image: Image, stacked_image: Image, base_pad_value: int=400, desired_aspect_ratio: tuple[int, int]=None) -> tuple[int, int]:
     """Return symmetric padding that contains the composition at the target ratio."""
+    return setup_print_padding_for_size(
+        original_image.size, stacked_image.size, base_pad_value, desired_aspect_ratio
+    )
+
+
+def setup_print_padding_for_size(
+    original_size: tuple[int, int],
+    stacked_size: tuple[int, int],
+    base_pad_value: int = 400,
+    desired_aspect_ratio: tuple[int, int] = None,
+) -> tuple[int, int]:
+    """Plan print padding from image sizes without constructing a canvas."""
     base_pad_value = max(0, int(base_pad_value))
-    vertical_padding = get_proportions(original_image.width, original_image.height, base_pad_value)
-    target_width, target_height = desired_aspect_ratio or (original_image.width, original_image.height)
+    original_width, original_height = original_size
+    content_width, content_height = stacked_size
+    vertical_padding = get_proportions(original_width, original_height, base_pad_value)
+    target_width, target_height = desired_aspect_ratio or (original_width, original_height)
     if target_width <= 0 or target_height <= 0:
         raise ValueError("Aspect ratio dimensions must be positive")
     target_ratio = target_width / target_height
-    content_width = stacked_image.width
-    content_height = stacked_image.height + 2 * vertical_padding
-    if content_width / content_height < target_ratio:
-        target_canvas_width = math.ceil(content_height * target_ratio)
+    padded_content_height = content_height + 2 * vertical_padding
+    if content_width / padded_content_height < target_ratio:
+        target_canvas_width = math.ceil(padded_content_height * target_ratio)
         horizontal_padding = math.ceil((target_canvas_width - content_width) / 2)
     else:
         target_canvas_height = math.ceil(content_width / target_ratio)
-        vertical_padding = max(vertical_padding, math.ceil((target_canvas_height - stacked_image.height) / 2))
+        vertical_padding = max(vertical_padding, math.ceil((target_canvas_height - content_height) / 2))
         horizontal_padding = 0
     return (horizontal_padding, vertical_padding)
 
@@ -707,7 +700,10 @@ def get_coordinates_from_address(address: str) -> tuple[float, float]:
         loc = Nominatim(user_agent="image_transformer", timeout=10)
         location = loc.geocode(address.strip())
     except (GeocoderTimedOut, GeocoderServiceError, OSError) as exc:
-        logging.getLogger("image_transformer.geocoding").exception("Geocoding failed")
+        logging.getLogger("image_transformer.geocoding").warning(
+            "Geocoding failed event=location_lookup_failed error_class=%s",
+            type(exc).__name__,
+        )
         raise ValueError("Could not look up this address. Check your connection and try again.") from exc
     if location:
         return (location.latitude, location.longitude)
@@ -810,12 +806,13 @@ def cleanup_directory(directory: str):
                 # Check if it's a file or directory and remove accordingly
                 if os.path.isfile(file_path):
                     os.remove(file_path)
-                    print(f"Removed file: {file_path}")
                 elif os.path.isdir(file_path):
                     shutil.rmtree(file_path)
-                    print(f"Removed directory: {file_path}")
-            except Exception as e:
-                print(f"Error removing {file_path}: {e}")
+            except Exception as exc:
+                logging.getLogger("image_transformer.cleanup").warning(
+                    "Directory cleanup failed event=directory_cleanup_failed error_class=%s",
+                    type(exc).__name__,
+                )
 
 
 # ----------------------------------------------- Basic Border Helper Functions ----------------------------------------------------------
@@ -833,34 +830,42 @@ def create_simple_border(image: Image, target_aspect_ratio: tuple[int, int], bor
     Returns:
         Image: A new PIL Image instance with the added border and adjusted size.
     """
-    # Ensure that the image is in the correct orientation
+    # EXIF transposition can create an oriented frame, so reject oversized
+    # source dimensions before Pillow performs it.
+    checked_size(*image.size)
     image = ImageOps.exif_transpose(image)
 
     img_width, img_height = image.size
-    current_aspect_ratio = img_width / img_height
+    checked_size(img_width, img_height)
     target_aspect_ratio_value = target_aspect_ratio[0] / target_aspect_ratio[1]
 
-    # Step 1: Add constant uniform border first
+    # Plan both expansions and the final canvas before allocating either one.
     uniform_border_size = int(min(img_width, img_height) * (border_percentage / 100)) // 2
-    image = ImageOps.expand(image, border=uniform_border_size, fill="white")
-    img_width, img_height = image.size
+    first_width = img_width + 2 * uniform_border_size
+    first_height = img_height + 2 * uniform_border_size
+    checked_size(first_width, first_height)
 
-    # Step 2: Adjust aspect ratio by padding evenly
-    current_aspect_ratio = img_width / img_height
+    # Adjust aspect ratio by padding evenly, preserving Python's current round.
+    current_aspect_ratio = first_width / first_height
     if current_aspect_ratio > target_aspect_ratio_value:
         # Too wide → pad top/bottom equally
-        new_height = round(img_width / target_aspect_ratio_value)
-        padding_needed = new_height - img_height
+        new_height = round(first_width / target_aspect_ratio_value)
+        padding_needed = new_height - first_height
         padding = (0, padding_needed // 2, 0, padding_needed - (padding_needed // 2))
     elif current_aspect_ratio < target_aspect_ratio_value:
         # Too tall → pad left/right equally
-        new_width = round(img_height * target_aspect_ratio_value)
-        padding_needed = new_width - img_width
+        new_width = round(first_height * target_aspect_ratio_value)
+        padding_needed = new_width - first_width
         padding = (padding_needed // 2, 0, padding_needed - (padding_needed // 2), 0)
     else:
         # Already correct aspect ratio
         padding = (0, 0, 0, 0)
 
+    checked_size(
+        first_width + padding[0] + padding[2],
+        first_height + padding[1] + padding[3],
+    )
+    image = ImageOps.expand(image, border=uniform_border_size, fill="white")
     image = ImageOps.expand(image, border=padding, fill="white")
     return image
 

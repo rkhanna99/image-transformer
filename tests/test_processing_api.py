@@ -78,6 +78,17 @@ class ProcessingApiTests(unittest.TestCase):
             time.sleep(0.02)
         self.fail(f"Job {job_id} did not finish in time")
 
+    def download_output_bytes(self, job, output):
+        response = self.client.get(
+            f"/download/{job['id']}/{output['output_filename']}"
+        )
+        try:
+            self.assertEqual(response.status_code, 200)
+            self.assertTrue(response.data)
+            return response.data
+        finally:
+            response.close()
+
     def test_legacy_palette_form_keeps_its_validation_page(self):
         response = self.client.post(
             "/palette",
@@ -115,7 +126,7 @@ class ProcessingApiTests(unittest.TestCase):
 
         output_pixels = []
         for output, preview_url in zip(job["outputs"], job["preview_urls"]):
-            with Image.open(output["output_path"]) as result:
+            with Image.open(io.BytesIO(self.download_output_bytes(job, output))) as result:
                 output_pixels.append(result.convert("RGB").getpixel((result.width // 2, result.height // 2)))
             preview = self.client.get(preview_url)
             try:
@@ -153,9 +164,9 @@ class ProcessingApiTests(unittest.TestCase):
         job = self.await_job(response.get_json()["id"])
         self.assertEqual(job["status"], "succeeded", job["error"])
         self.assertEqual([output["client_image_id"] for output in job["outputs"]], ["left", "right"])
-        self.assertNotEqual(job["outputs"][0]["output_path"], job["outputs"][1]["output_path"])
+        self.assertNotEqual(job["outputs"][0]["output_filename"], job["outputs"][1]["output_filename"])
         self.assertTrue(all("metadata_options" not in output for output in job["outputs"]))
-        with Image.open(job["outputs"][0]["output_path"]) as output:
+        with Image.open(io.BytesIO(self.download_output_bytes(job, job["outputs"][0]))) as output:
             self.assertEqual(output.size, (102, 128))
             self.assertEqual(output.convert("RGB").getpixel((3, 32)), (240, 20, 20))
             self.assertEqual(output.convert("RGB").getpixel((2, 32)), (255, 255, 255))
@@ -186,7 +197,7 @@ class ProcessingApiTests(unittest.TestCase):
         self.assertEqual([output["client_image_id"] for output in job["outputs"]], [entry["clientImageId"] for entry in entries])
         for output, entry in zip(job["outputs"], entries):
             self.assertEqual(output["metadata_options"], {key: entry[key] for key in ("overlayStyle", "themeTone", "showGpsCoordinates", "showColorStrip")})
-            with Image.open(output["output_path"]) as image:
+            with Image.open(io.BytesIO(self.download_output_bytes(job, output))) as image:
                 expected = {"card": (104, 83), "overlay": (96, 64), "film": (106, 78)}.get(entry["overlayStyle"])
                 if expected:
                     self.assertEqual(image.size, expected)
@@ -210,7 +221,7 @@ class ProcessingApiTests(unittest.TestCase):
         self.assertEqual(job["status"], "succeeded", job["error"])
         output = job["outputs"][0]
         self.assertFalse(output["metadata_options"]["showGpsCoordinates"])
-        with Image.open(output["output_path"]) as image:
+        with Image.open(io.BytesIO(self.download_output_bytes(job, output))) as image:
             self.assertEqual(image.size, (106, 106))
 
     def test_invalid_metadata_design_rejected_before_job_creation(self):

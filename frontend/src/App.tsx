@@ -28,7 +28,6 @@ export default function App() {
   const [dark, setDark] = useState(false);
   const [printMode, setPrintMode] = useState(false);
   const [compareOriginal, setCompareOriginal] = useState(false);
-  const [printCanvas, setPrintCanvas] = useState<HTMLCanvasElement | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const navigationRef = useRef<(targetTool: Tool) => void>(() => {});
   const workspace = useWorkspaceSources({ navigateRef: navigationRef });
@@ -49,7 +48,7 @@ export default function App() {
     ensurePreviewSource,
     retainPreviewSource,
   } = workspace;
-  const jobs = useJobManager({ sourcesRef, mountedRef, tool, pathname });
+  const jobs = useJobManager({ sources, sourcesRef, mountedRef, tool, pathname });
   const {
     artifacts,
     setArtifacts,
@@ -71,6 +70,8 @@ export default function App() {
     savedPollingError,
     setSavedPollingError,
     recoveryJobs,
+    recoveryLinks,
+    dismissRecoveryLink,
     updateArtifact,
     startJob,
     retryJob,
@@ -185,6 +186,7 @@ export default function App() {
   });
   const navigate = useCallback((next: Tool | string, push = true) => {
     const path = next in TOOL_CATALOG ? TOOL_CATALOG[next as Tool].path : next;
+    setPrintMode(false);
     if (push && location.pathname !== path) history.pushState({}, "", path);
     setPathname(path);
     if (path.startsWith("/results/")) {
@@ -209,12 +211,10 @@ export default function App() {
   const toolKey = (targetTool: Tool, id: string) => `${targetTool}:${id}`;
   const selectedArtifact = selectedSource ? artifacts[toolKey(tool, selectedSource.id)] : undefined;
   const shownUrl = selectedArtifact?.job.preview_urls[selectedArtifact.index] || "";
-  const imageFor3d =
-    savedJob?.preview_urls[savedIndex] ||
-    (tool === "qrcode" ? currentQrPreview?.image_data_url || "" : shownUrl);
   useEffect(() => {
     const onPop = () => {
       const path = window.location.pathname;
+      setPrintMode(false);
       setPathname(path);
       setTool(toolForPath(path));
       setSavedJob(null);
@@ -230,6 +230,7 @@ export default function App() {
   }, []);
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (printMode) return;
       if (
         event.altKey ||
         event.ctrlKey ||
@@ -256,7 +257,7 @@ export default function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [savedJob, sources, selected]);
+  }, [printMode, savedJob, sources, selected]);
 
   const removeSource = (id: string) => {
     clearMetadataPreviewSource(id);
@@ -267,28 +268,6 @@ export default function App() {
       Object.fromEntries(Object.entries(previous).filter(([key]) => !key.endsWith(`:${id}`))),
     );
   };
-  useEffect(() => {
-    if (!imageFor3d) {
-      setPrintCanvas(null);
-      return;
-    }
-    let alive = true;
-    const image = new Image();
-    image.onload = () => {
-      if (!alive) return;
-      const canvas = document.createElement("canvas");
-      canvas.width = image.naturalWidth;
-      canvas.height = image.naturalHeight;
-      canvas.getContext("2d")?.drawImage(image, 0, 0);
-      setPrintCanvas(canvas);
-    };
-    image.onerror = () => setPrintCanvas(null);
-    image.src = imageFor3d;
-    return () => {
-      alive = false;
-    };
-  }, [imageFor3d]);
-
   const navigateTool = (next: Tool) => navigate(next);
   const saveBlob = (url: string, filename?: string) => {
     const anchor = document.createElement("a");
@@ -302,6 +281,14 @@ export default function App() {
     : activeArtifact?.tool === tool
       ? activeArtifact.job
       : selectedArtifact?.job || null;
+  const selectedBatch =
+    !isResults && currentJob
+      ? selectedArtifact?.job.id === currentJob.id
+        ? selectedArtifact.batch
+        : activeArtifact?.job.id === currentJob.id
+          ? activeArtifact.batch
+          : undefined
+      : undefined;
   const {
     currentMetadataArtifact,
     currentBorderArtifact,
@@ -313,7 +300,9 @@ export default function App() {
     artifacts,
     selectedSource,
     selectedArtifact,
+    selectedBatch,
     currentJob,
+    isSavedResult: isResults,
     tool,
     borderSize,
     borderRatio,
@@ -348,6 +337,21 @@ export default function App() {
                 ? shownUrl
                 : currentMetadataPreview
               : shownUrl);
+  const hasCurrentGeneratedArtifact =
+    (tool === "border" && currentBorderArtifact) ||
+    (tool === "palette" && currentPaletteArtifact) ||
+    (tool === "metadata" && currentMetadataArtifact);
+  const printUrl = isResults
+    ? savedJob?.status === "succeeded"
+      ? savedJob.preview_urls[savedIndex] || ""
+      : ""
+    : tool === "qrcode"
+      ? qrResult && !qrDirty && !qrStale
+        ? qrResult.image_data_url
+        : ""
+      : !compareOriginal && currentJob?.status === "succeeded" && hasCurrentGeneratedArtifact
+        ? shownUrl
+        : "";
   const uploadClick = () => fileInput.current?.click();
   const dropHandler = (event: React.DragEvent) => {
     event.preventDefault();
@@ -384,22 +388,52 @@ export default function App() {
         palettePreviewError,
         qrPreviewPending,
         qrPreviewError,
-        qrResult,
-        qrDirty,
-        qrStale,
         jobHasStaleOutputs,
         printMode,
-        printCanvas,
+        printUrl,
         dark,
         onDrop: dropHandler,
         onChooseFiles: uploadClick,
-        onRequestSourceDisplay: async (source) => {
-          try {
-            const sourceId = await ensurePreviewSource(source);
-            return sourceId ? `/api/preview-sources/${encodeURIComponent(sourceId)}/display` : null;
-          } catch {
-            return null;
-          }
+        onRequestSourceDisplay: ({ source, forceRefresh, signal }) => {
+          const isCurrentSource = () =>
+            sourcesRef.current.some(
+              (item) => item.id === source.id && item.previewUrl === source.previewUrl,
+            );
+          if (signal.aborted || !isCurrentSource()) return Promise.resolve(null);
+          return new Promise((resolve) => {
+            let settled = false;
+            const finish = (url: string | null) => {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener("abort", abortRequest);
+              resolve(url);
+            };
+            const abortRequest = () => finish(null);
+            signal.addEventListener("abort", abortRequest, { once: true });
+            if (signal.aborted) {
+              abortRequest();
+              return;
+            }
+
+            previewScheduler.queue.schedule(
+              `border-display:${source.id}`,
+              0,
+              async (queueSignal) => {
+                if (signal.aborted || queueSignal.aborted || !isCurrentSource()) return null;
+                let sourceId: string | null;
+                try {
+                  sourceId = await ensurePreviewSource(source, forceRefresh);
+                } catch {
+                  return null;
+                }
+                if (signal.aborted || queueSignal.aborted || !sourceId || !isCurrentSource())
+                  return null;
+                return `/api/preview-sources/${encodeURIComponent(sourceId)}/display`;
+              },
+              finish,
+              () => finish(null),
+            );
+          });
         },
         onDimensions: (sourceId, width, height) =>
           setSources((items) =>
@@ -587,6 +621,29 @@ export default function App() {
           </span>
           <button className="btn-secondary" disabled={busy} onClick={() => void retryJob(jobId)}>
             Retry status
+          </button>
+        </div>
+      ))}
+      {Object.entries(recoveryLinks).map(([jobId, recovery]) => (
+        <div
+          key={`recovered-${jobId}`}
+          className="mx-auto flex max-w-[1800px] flex-wrap items-center justify-between gap-2 px-4 pb-2 text-sm text-[var(--fg-secondary)] md:px-8"
+        >
+          <span className="notice flex-1">
+            Some {recovery.tool} outputs were superseded by newer results. {" "}
+            <a
+              data-testid="recovered-saved-link"
+              className="underline"
+              href={recovery.url}
+            >
+              Open saved results
+            </a>
+          </span>
+          <button
+            className="btn-secondary"
+            onClick={() => dismissRecoveryLink(jobId)}
+          >
+            Dismiss
           </button>
         </div>
       ))}

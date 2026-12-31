@@ -9,6 +9,7 @@ import threading
 from typing import TYPE_CHECKING, Any
 
 from services import job_workers
+from services.job_errors import job_error_message
 
 if TYPE_CHECKING:
     from services.job_store import JobStore
@@ -95,8 +96,16 @@ class JobQueue:
             )
             logger.info("Succeeded job_id=%s outputs=%s", job_id, len(result["outputs"]))
         except Exception as exc:
-            self.store.update_job(job_id, status="failed", error=str(exc))
-            logger.exception("Failed job_id=%s", job_id)
+            self.store.update_job(
+                job_id,
+                status="failed",
+                error=job_error_message(exc),
+            )
+            logger.error(
+                "Job failed event=job_failed job_id=%s error_class=%s",
+                job_id,
+                type(exc).__name__,
+            )
         finally:
             with self._lock:
                 self._futures.pop(job_id, None)

@@ -2,7 +2,9 @@
 
 from pathlib import Path
 
-from flask import Blueprint, current_app, jsonify, redirect, send_from_directory, url_for
+from flask import Blueprint, current_app, jsonify, redirect, send_file, send_from_directory, url_for
+
+from services.job_results import JobArtifactsExpired
 
 
 pages = Blueprint("pages", __name__)
@@ -20,8 +22,19 @@ def healthcheck():
 
 @pages.get("/static/uploads/jobs/<job_id>/<path:filename>")
 def job_asset(job_id: str, filename: str):
-    upload_root = Path(current_app.config["TOOLKIT_UPLOAD_ROOT"])
-    return send_from_directory(str(upload_root / job_id), filename)
+    results = current_app.extensions["image_transformer"].job_results
+    try:
+        job = results.for_download(job_id)
+        if job is None:
+            return jsonify({"error": "Result not found"}), 404
+        artifact = results.artifact_path(job, filename, role="inline")
+    except JobArtifactsExpired:
+        return jsonify({
+            "error": "These job files are no longer available. Upload the original and generate again."
+        }), 410
+    if artifact is None:
+        return jsonify({"error": "Result not found"}), 404
+    return send_file(artifact)
 
 
 def frontend_shell():

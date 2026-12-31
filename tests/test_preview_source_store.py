@@ -11,7 +11,6 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
-from Pylette import extract_colors
 
 _test_storage = tempfile.TemporaryDirectory(prefix="image-toolkit-preview-source-tests-")
 from application import create_app
@@ -278,16 +277,24 @@ class PreviewSourceStoreTests(unittest.TestCase):
         analysis.release_source(source.source_id)
         self.assertNotIn(source.source_id, analysis._sources)
 
-    def test_original_palette_cache_preserves_pylette_results(self):
+    def test_original_palette_cache_matches_frozen_preupgrade_results(self):
         source = self.register(payload=colorful_png_bytes())
         analysis = PreviewAnalysisCache(self.store)
-        expected = extract_colors(image=str(source.original_path), palette_size=7)
         first = analysis.palette(source, original_style=True, count=7)
         second = analysis.palette(source, original_style=True, count=7)
+        expected = [
+            ((20, 100, 179), 0.23712158203125),
+            ((89, 84, 91), 0.1506500244140625),
+            ((225, 110, 37), 0.12750244140625),
+            ((117, 50, 167), 0.1262969970703125),
+            ((37, 169, 71), 0.1224365234375),
+            ((233, 189, 30), 0.118011474609375),
+            ((209, 30, 45), 0.11798095703125),
+        ]
         self.assertIs(first, second)
         self.assertEqual(
-            [(tuple(color.rgb), color.freq) for color in first.colors],
-            [(tuple(color.rgb), color.freq) for color in expected.colors],
+            [(tuple(int(channel) for channel in color.rgb), color.freq) for color in first.colors],
+            expected,
         )
 
     def test_concurrent_requests_share_one_palette_fit(self):
@@ -419,7 +426,7 @@ class PreviewSourceApiTests(unittest.TestCase):
         self.assertEqual(job["outputs"][0]["metadata_options"]["overlayStyle"], "card")
         self.assertEqual(job["outputs"][0]["photo_title"], "Staged")
         self.assertEqual(preview_analysis_cache.metrics["palette_fits"], fits_after_preview, "Generate reuses the palette fit from the live preview.")
-        self.assertTrue(Path(job["outputs"][0]["output_path"]).is_file())
+        self.assertNotIn("output_path", job["outputs"][0])
         download = self.client.get(f"/download/{job['id']}/{job['outputs'][0]['output_filename']}")
         try:
             self.assertEqual(download.status_code, 200)
@@ -524,9 +531,14 @@ class PreviewSourceApiTests(unittest.TestCase):
         self.assertEqual([output["client_image_id"] for output in job["outputs"]], ["staged", "new-upload"])
         self.assertEqual([output["metadata_options"]["overlayStyle"] for output in job["outputs"]], ["film", "overlay"])
         pixels = []
-        for output in job["outputs"]:
-            with Image.open(output["output_path"]) as image:
-                pixels.append(image.convert("RGB").getpixel((image.width // 2, image.height // 2)))
+        for output, image_url in zip(job["outputs"], job["image_urls"]):
+            image_response = self.client.get(image_url)
+            try:
+                self.assertEqual(image_response.status_code, 200)
+                with Image.open(io.BytesIO(image_response.data)) as image:
+                    pixels.append(image.convert("RGB").getpixel((image.width // 2, image.height // 2)))
+            finally:
+                image_response.close()
         self.assertGreater(pixels[0][0], pixels[0][2])
         self.assertGreater(pixels[1][2], pixels[1][0])
 

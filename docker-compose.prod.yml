@@ -6,9 +6,10 @@ services:
       - "5000:5000"
     environment:
       DEV: "0"
+      TOOLKIT_UPLOAD_ROOT: /app/data/artifacts/jobs
     volumes:
       - toolkit_jobs:/app/data/jobs
-      - toolkit_uploads:/app/static/uploads
+      - toolkit_uploads:/app/data/artifacts
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5000/', timeout=3)"]

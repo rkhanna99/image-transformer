@@ -5,8 +5,10 @@ import os
 from pathlib import Path
 import secrets
 
-from flask import Flask
+from flask import Flask, abort, jsonify, render_template, request
 from livereload import Server
+from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.utils import safe_join
 
 from routers.jobs import create_jobs_blueprint
 from routers.location import create_location_blueprint
@@ -16,7 +18,11 @@ from routers.previews import create_previews_blueprint
 from routers.qr import create_qr_blueprint
 from runtime import RuntimeSettings, create_runtime
 from services.job_uploads import upload_root
+from services.image_intake import DEFAULT_MAX_IMAGE_PIXELS
 from services.preview_source_store import DEFAULT_MAX_SOURCE_BYTES
+
+
+DEFAULT_MAX_REQUEST_BYTES = 256 * 1024 * 1024
 
 
 logger = logging.getLogger("image_transformer.app")
@@ -30,8 +36,9 @@ logging.basicConfig(
 def create_app(config: dict | None = None, *, serves_requests: bool | None = None) -> Flask:
     overrides = config or {}
     project_root = Path(overrides.get("PROJECT_ROOT", PROJECT_ROOT)).resolve()
-    configured_upload_root = overrides.get("TOOLKIT_UPLOAD_ROOT", upload_root())
-    upload_directory = Path(configured_upload_root).resolve()
+    configured_upload_root = overrides.get("TOOLKIT_UPLOAD_ROOT", upload_root(project_root))
+    configured_upload_directory = Path(configured_upload_root).expanduser().absolute()
+    upload_directory = configured_upload_directory.resolve()
     job_store_directory = Path(
         overrides.get(
             "TOOLKIT_JOB_STORE",
@@ -58,6 +65,7 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
         SECRET_KEY=overrides.get("SECRET_KEY", os.getenv("SECRET_KEY") or secrets.token_hex(32)),
         PROJECT_ROOT=str(project_root),
         TOOLKIT_UPLOAD_ROOT=str(upload_directory),
+        TOOLKIT_UPLOAD_ROOT_CONFIGURED=str(configured_upload_directory),
         TOOLKIT_JOB_STORE=str(job_store_directory),
         TOOLKIT_PREVIEW_ROOT=str(preview_source_directory),
         TOOLKIT_PREVIEW_TTL_SECONDS=int(
@@ -72,7 +80,7 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
         TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS=int(
             overrides.get(
                 "TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS",
-                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS", 100_000_000),
+                os.getenv("TOOLKIT_PREVIEW_MAX_SOURCE_PIXELS", DEFAULT_MAX_IMAGE_PIXELS),
             )
         ),
         TOOLKIT_PREVIEW_MAX_TOTAL_BYTES=int(
@@ -105,6 +113,24 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
         FLASK_ENV=overrides.get("FLASK_ENV", os.getenv("FLASK_ENV", "")),
         FLASK_DEBUG=overrides.get("FLASK_DEBUG", os.getenv("FLASK_DEBUG", "true")),
         TOOLKIT_RELOAD=overrides.get("TOOLKIT_RELOAD", os.getenv("TOOLKIT_RELOAD", "0")),
+        MAX_CONTENT_LENGTH=int(
+            overrides.get(
+                "MAX_CONTENT_LENGTH",
+                overrides.get(
+                    "TOOLKIT_MAX_REQUEST_BYTES",
+                    os.getenv("TOOLKIT_MAX_REQUEST_BYTES", DEFAULT_MAX_REQUEST_BYTES),
+                ),
+            )
+        ),
+        MAX_FORM_MEMORY_SIZE=int(
+            overrides.get(
+                "MAX_FORM_MEMORY_SIZE",
+                overrides.get("TOOLKIT_MAX_FORM_MEMORY_BYTES", os.getenv("TOOLKIT_MAX_FORM_MEMORY_BYTES", 1024 * 1024)),
+            )
+        ),
+        MAX_FORM_PARTS=int(
+            overrides.get("MAX_FORM_PARTS", overrides.get("TOOLKIT_MAX_FORM_PARTS", os.getenv("TOOLKIT_MAX_FORM_PARTS", 128)))
+        ),
         SEND_FILE_MAX_AGE_DEFAULT=3600,
     )
     app.config.update(overrides)
@@ -136,8 +162,80 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
     app.register_blueprint(create_palette_blueprint(runtime))
     app.register_blueprint(create_qr_blueprint(runtime))
 
+    @app.before_request
+    def exclude_private_uploads_from_static():
+        if request.endpoint != "static":
+            return None
+        filename = (request.view_args or {}).get("filename")
+        if not isinstance(filename, str):
+            abort(404)
+        static_root = Path(app.static_folder).absolute()
+        candidate = safe_join(str(static_root), filename)
+        if candidate is None:
+            abort(404)
+
+        candidate_path = Path(candidate).absolute()
+        public_ui_root = static_root / "ui"
+        try:
+            candidate_path.relative_to(public_ui_root)
+        except ValueError:
+            abort(404)
+
+        current_path = candidate_path
+        while current_path != static_root.parent:
+            if current_path.is_symlink():
+                abort(404)
+            if current_path == static_root:
+                break
+            current_path = current_path.parent
+
+        candidate_paths = (candidate_path, candidate_path.resolve(strict=False))
+        private_roots = (
+            Path(app.config["TOOLKIT_UPLOAD_ROOT_CONFIGURED"]).absolute(),
+            Path(app.config["TOOLKIT_UPLOAD_ROOT"]).resolve(strict=False),
+            Path(app.config["TOOLKIT_JOB_STORE"]).resolve(strict=False),
+            Path(app.config["TOOLKIT_PREVIEW_ROOT"]).resolve(strict=False),
+        )
+        for candidate_path in candidate_paths:
+            for upload_path in private_roots:
+                try:
+                    candidate_path.relative_to(upload_path)
+                except ValueError:
+                    continue
+                abort(404)
+        return None
+
+    @app.after_request
+    def private_result_delivery_headers(response):
+        if request.endpoint in {
+            "pages.job_asset",
+            "jobs.download_file",
+            "jobs.download_all_files",
+        }:
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        if (
+            request.endpoint == "static"
+            and request.method in {"GET", "HEAD"}
+            and response.status_code in {200, 206}
+        ):
+            filename = (request.view_args or {}).get("filename")
+            if isinstance(filename, str) and filename.startswith("ui/") and filename.endswith(".js"):
+                response.headers["Content-Type"] = "text/javascript; charset=utf-8"
+        return response
+
     if str(app.config["TOOLKIT_TEST_METRICS"]).lower() in {"1", "true"}:
         app.register_blueprint(create_test_metrics_blueprint(runtime))
+
+    @app.errorhandler(RequestEntityTooLarge)
+    def request_too_large(_exc):
+        if request.method == "POST" and request.path == "/palette":
+            return render_template(
+                "palette_validation.html",
+                error="The uploaded request is too large. Please reduce the image or choose another.",
+                num_colors="",
+            ), 413
+        return jsonify({"error": "The uploaded request is too large. Reduce its size and try again."}), 413
 
     return app
 

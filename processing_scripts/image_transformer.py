@@ -4,14 +4,17 @@ from pathlib import Path
 import math
 
 from PIL import Image, ImageOps
-from Pylette import extract_colors
 
-from processing_scripts.color_palette import extract_dominant_palette
-from processing_scripts.helpers import get_image_metadata, get_proportions, save_image, setup_print_padding
+from processing_scripts.canvas_limits import checked_size
+from processing_scripts.color_palette import extract_colors, extract_dominant_palette
+from processing_scripts.helpers import (
+    get_image_metadata, get_proportions, save_image, setup_print_padding_for_size,
+)
 from processing_scripts.metadata_renderers import (
     MetadataRenderContext,
     MetadataRenderOptions,
     RENDERERS,
+    metadata_composition_size,
     pad_to_ratio,
     ratio_canvas_size,
 )
@@ -43,42 +46,50 @@ def process_prepared_image(
         ratio_label=f"{print_aspect_ratio[0]}:{print_aspect_ratio[1]}" if print_aspect_ratio else "DEFAULT",
         original_photo_width=original_photo_width or photo.width,
     )
-    composition = RENDERERS[options.style](context, options)
+    if max_preview_dimension is not None and max_preview_dimension <= 0:
+        raise ValueError("Preview dimension must be positive")
+
+    composition_size = metadata_composition_size(context, options)
 
     if options.style == "original":
         if used_for_print:
-            horizontal, vertical = setup_print_padding(photo, composition, 400, print_aspect_ratio)
+            horizontal, vertical = setup_print_padding_for_size(
+                photo.size, composition_size, 400, print_aspect_ratio
+            )
         else:
             horizontal = vertical = get_proportions(photo.width, photo.height, 600)
         padding = (horizontal, vertical, horizontal, vertical)
-        canvas_size = (composition.width + horizontal * 2, composition.height + vertical * 2)
-        if max_preview_dimension is None:
-            return ImageOps.expand(composition, border=padding, fill=options.background)
+        canvas_size = (composition_size[0] + horizontal * 2, composition_size[1] + vertical * 2)
     elif print_aspect_ratio is not None:
-        canvas_size = ratio_canvas_size(composition.size, print_aspect_ratio)
+        canvas_size = ratio_canvas_size(composition_size, print_aspect_ratio)
         padding = None
-        if max_preview_dimension is None:
-            return pad_to_ratio(composition, print_aspect_ratio, options.background)
     else:
-        canvas_size = composition.size
+        canvas_size = composition_size
         padding = None
-        if max_preview_dimension is None:
-            return composition
 
     if max_preview_dimension is None:
-        raise AssertionError("An output sizing path was not selected")
-    if max_preview_dimension <= 0:
-        raise ValueError("Preview dimension must be positive")
+        checked_size(*canvas_size)
+        composition = RENDERERS[options.style](context, options)
+        if options.style == "original":
+            checked_size(
+                composition.width + padding[0] + padding[2],
+                composition.height + padding[1] + padding[3],
+            )
+            return ImageOps.expand(composition, border=padding, fill=options.background)
+        if print_aspect_ratio is not None:
+            return pad_to_ratio(composition, print_aspect_ratio, options.background)
+        return composition
 
     scale = min(1.0, max_preview_dimension / max(canvas_size))
-    final_size = (
+    final_size = checked_size(
         max(1, math.ceil(canvas_size[0] * scale)),
         max(1, math.ceil(canvas_size[1] * scale)),
     )
-    rendered_size = (
-        max(1, round(composition.width * scale)),
-        max(1, round(composition.height * scale)),
+    rendered_size = checked_size(
+        max(1, round(composition_size[0] * scale)),
+        max(1, round(composition_size[1] * scale)),
     )
+    composition = RENDERERS[options.style](context, options)
     if rendered_size != composition.size:
         composition = composition.resize(rendered_size, Image.Resampling.LANCZOS)
     result = Image.new("RGB", final_size, options.background)

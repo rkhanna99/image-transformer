@@ -129,8 +129,8 @@ export function IntakeDropDock({
         <Plus size={14} /> Add photos
       </button>
     </div>
-    <p data-testid="intake-preview-notice" className="px-1 text-xs leading-relaxed text-[var(--fg-muted)]">
-      Metadata and Palette previews send the selected photo to the server. QR sends it when used as a reference. Border stays in your browser unless it needs a server preview.
+    <p data-testid="intake-preview-notice" className="px-1 text-xs leading-relaxed text-[var(--fg-secondary)]">
+      Metadata and Palette previews send the selected photo to the server. QR sends a photo only as a reference. Border edits stay in your browser unless a preview needs server support. Exports use the server. Saved results are stored on the server. Anyone with the link can view them.
     </p>
     </>
   );

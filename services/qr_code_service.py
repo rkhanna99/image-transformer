@@ -4,13 +4,13 @@ import base64
 from dataclasses import dataclass
 from io import BytesIO
 import re
-import warnings
 from urllib.parse import urlsplit
 
 import qrcode
 from PIL import Image, ImageOps, UnidentifiedImageError
 from qrcode.exceptions import DataOverflowError
 
+from services.image_intake import ImageIntakeInvalid, ImageIntakeTooLarge, inspect_image
 from services.image_upload_service import extract_dominant_palette, palette_color_samples
 
 
@@ -171,30 +171,35 @@ def _read_reference_palette(reference_image) -> list[tuple[tuple[int, int, int],
     if not reference_image:
         return []
 
-    contents = reference_image.stream.read(MAX_REFERENCE_BYTES + 1)
-    if len(contents) > MAX_REFERENCE_BYTES:
-        raise ValueError('Reference images must be 10 MB or smaller.')
-    if not contents:
-        raise ValueError('The selected reference image is empty.')
+    try:
+        inspection = inspect_image(
+            reference_image.stream,
+            reference_image.filename,
+            max_bytes=MAX_REFERENCE_BYTES,
+            max_pixels=MAX_REFERENCE_PIXELS,
+        )
+    except ImageIntakeTooLarge as exc:
+        if exc.limit_kind == 'bytes':
+            raise
+        raise ValueError('Reference images must contain 25 megapixels or fewer.') from exc
+    except ImageIntakeInvalid as exc:
+        raise ValueError(
+            'Unable to read this image. Please upload a valid, supported image file.'
+        ) from exc
 
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter('error', Image.DecompressionBombWarning)
-            with Image.open(BytesIO(contents)) as image:
-                width, height = image.size
-                if width <= 0 or height <= 0 or width * height > MAX_REFERENCE_PIXELS:
-                    raise ValueError('Reference images must contain 25 megapixels or fewer.')
-                image.load()
-                image = ImageOps.exif_transpose(image)
-                palette = extract_dominant_palette(image, PALETTE_COLOR_COUNT)
-                return palette_color_samples(palette)
+        with Image.open(reference_image.stream, formats=(inspection.image_format,)) as image:
+            image.load()
+            image = ImageOps.exif_transpose(image)
+            palette = extract_dominant_palette(image, PALETTE_COLOR_COUNT)
+            return palette_color_samples(palette)
     except ValueError as exc:
         if str(exc) == 'The image has no visible pixels.':
             return []
         if str(exc).startswith('Reference images must contain'):
             raise
         raise ValueError('Unable to read this image. Please upload a valid, supported image file.') from exc
-    except (OSError, UnidentifiedImageError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+    except (OSError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
         raise ValueError('Unable to read this image. Please upload a valid, supported image file.') from exc
 
 

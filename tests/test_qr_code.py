@@ -174,12 +174,14 @@ class TestQrCode(unittest.TestCase):
 
     def test_reference_image_byte_limit_is_enforced(self):
         oversized = BytesIO(b'x' * (MAX_REFERENCE_BYTES + 1))
-        response = self.post_qr({
-            'url': 'https://example.com',
-            'reference_image': (oversized, 'large.png'),
-        })
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('10 MB', response.get_json()['error'])
+        with self.post_qr(
+            {
+                'url': 'https://example.com',
+                'reference_image': (oversized, 'large.png'),
+            }
+        ) as response:
+            self.assertEqual(response.status_code, 413)
+            self.assertIn('10 MB', response.get_json()['error'])
 
     def test_reference_image_pixel_limit_is_enforced_before_palette_extraction(self):
         width, height = 5001, 5000
@@ -196,29 +198,9 @@ class TestQrCode(unittest.TestCase):
                 'url': 'https://example.com/oversized-reference',
                 'reference_image': (upload, 'over-25mp.jpg'),
             })
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('25 megapixels', response.get_json()['error'])
-        extractor.assert_not_called()
-
-    def test_reference_image_pixel_limit_is_enforced_before_palette_extraction(self):
-        width, height = 5001, 5000
-        self.assertGreater(width * height, MAX_REFERENCE_PIXELS)
-        image = Image.new('RGB', (width, height), (24, 48, 72))
-        upload = BytesIO()
-        image.save(upload, format='JPEG', quality=40)
-        image.close()
-        self.assertLess(len(upload.getvalue()), MAX_REFERENCE_BYTES)
-        upload.seek(0)
-
-        with patch('services.qr_code_service.extract_dominant_palette') as extractor:
-            response = self.post_qr({
-                'url': 'https://example.com/oversized-reference',
-                'reference_image': (upload, 'over-25mp.jpg'),
-            })
-
-        self.assertEqual(response.status_code, 400)
-        self.assertIn('25 megapixels', response.get_json()['error'])
+        with response:
+            self.assertEqual(response.status_code, 400)
+            self.assertIn('25 megapixels', response.get_json()['error'])
         extractor.assert_not_called()
 
     def test_low_contrast_and_reversed_manual_pairs_are_preserved_with_warnings(self):

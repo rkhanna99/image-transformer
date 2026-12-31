@@ -31,6 +31,20 @@ export function HomePage({ images, dark, onNavigate, onFilesDropped }: HomePageP
             Choose a tool below, or drop photos directly onto any card.
           </p>
         </div>
+        <div
+          data-testid="home-processing-notice"
+          className="mx-auto max-w-4xl space-y-2 text-center text-xs leading-relaxed text-[var(--fg-secondary)]"
+        >
+          <p>
+            Metadata and Palette previews send the selected photo to the server. QR sends a photo only
+            as a reference. Border edits stay in your browser unless a preview needs server support.
+            Exports use the server.
+          </p>
+          <p>
+            Enter both coordinates to skip address lookup through Nominatim. Saved results are stored
+            on the server. Anyone with the link can view them.
+          </p>
+        </div>
         <div className="mx-auto grid max-w-4xl grid-cols-1 gap-5 sm:grid-cols-2">
           {TOOL_CARDS.map((tool) => (
             <ToolCard
@@ -42,9 +56,6 @@ export function HomePage({ images, dark, onNavigate, onFilesDropped }: HomePageP
             />
           ))}
         </div>
-        <p className="text-center text-xs text-[var(--fg-muted)]">
-          Your workspace starts empty. Uploads stay in this browser session.
-        </p>
       </div>
     </main>
   );

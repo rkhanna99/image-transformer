@@ -9,13 +9,16 @@ RUN pnpm --dir frontend build
 FROM python:3.11-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 FLASK_APP=app.py DEV=0
 WORKDIR /app
-COPY requirements.txt ./
-RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt gunicorn
+COPY requirements.txt constraints-runtime.txt ./
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir -c constraints-runtime.txt -r requirements.txt gunicorn \
+    && pip check
 COPY . ./
 COPY --from=frontend-build /app/static/ui ./static/ui
-RUN mkdir -p data/jobs static/uploads/jobs fonts /home/appuser \
+RUN mkdir -p data/jobs data/artifacts/jobs fonts /home/appuser \
     && groupadd -r appuser && useradd -r -g appuser appuser \
-    && chown -R appuser:appuser /app /home/appuser
+    && chown -R appuser:appuser /app /home/appuser \
+    && python -c "from PIL import ImageFont; font = ImageFont.truetype('fonts/timesbd.ttf', 14); assert font.getbbox('Font check')[2] > 0"
 USER appuser
 EXPOSE 5000
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \

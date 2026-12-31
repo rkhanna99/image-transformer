@@ -1,159 +1,23 @@
-// React workspace smoke regression. Requires Node 22+, Chrome, and the built UI.
+// React workspace browser journey and named scenario launcher. Requires Node 22+, Chrome, and the built UI.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const net = require('node:net');
-const { spawn, spawnSync } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
+const { openHome, restorePageInterceptors, runBrowserScenario } = require('./browser/harness.cjs');
+const workspace = require('./browser/workspace.cjs');
+const { makeHighColorPngFixture, makeTinyPngFixture } = workspace;
 
 const projectRoot = path.resolve(__dirname, '..');
-const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-async function freePort() {
-    const server = net.createServer();
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    const port = server.address().port;
-    await new Promise(resolve => server.close(resolve));
-    return port;
-}
-async function until(check, label) {
-    const deadline = Date.now() + 30000;
-    let lastValue = 'no response';
-    while (Date.now() < deadline) {
-        try { const value = await check(); lastValue = String(value); if (value) return value; } catch (error) { lastValue = error.message; }
-        await delay(100);
-    }
-    throw new Error('Timed out: ' + label + ' (last check: ' + lastValue + ')');
-}
 
-(async () => {
-    const browserPath = process.env.CHROME_BIN || [
-        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-        '/usr/bin/google-chrome', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    ].find(candidate => fs.existsSync(candidate));
-    assert(browserPath, 'Set CHROME_BIN to your Chrome executable.');
-    assert.equal(typeof WebSocket, 'function', 'This check requires Node 22 or newer.');
-    const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'image-toolkit-react-browser-'));
-    const children = [];
-    let socket, rpc;
-    let serverLog = '';
+async function scenarioFullJourney(context) {
+    const { origin, temporaryRoot, serverOwned, rpc, evaluate, click, setText, setInput, setFiles, until, browserErrors, delay } = context;
     let borderDragP95Ms = null;
     let paletteCold32Ms = null;
     let paletteWarmSevenP95Ms = null;
     let metadataTypingMs = null;
     let qrTypingMs = null;
+    await openHome(context);
     try {
-        const port = await freePort(), debugPort = await freePort();
-        const origin = process.env.TOOLKIT_BASE_URL || `http://127.0.0.1:${port}`;
-        if (!process.env.TOOLKIT_BASE_URL) {
-            const server = spawn(process.env.PYTHON || 'python3', ['-c',
-                "import socket; socket.getfqdn = lambda host=None: host or 'localhost'; from unittest.mock import patch; from services.job_store import JobStore; patch.object(JobStore, 'mark_incomplete_jobs_failed').start(); import runpy; runpy.run_path('app.py', run_name='__main__')",
-            ], {
-                cwd: projectRoot, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
-                env: { ...process.env, DEV: '0', HOST: '127.0.0.1', PORT: String(port), PYTHONDONTWRITEBYTECODE: '1', TOOLKIT_TEST_METRICS: '1', TOOLKIT_JOB_STORE: path.join(temporaryRoot, 'jobs'), TOOLKIT_UPLOAD_ROOT: path.join(temporaryRoot, 'uploads', 'jobs'), TOOLKIT_PREVIEW_ROOT: path.join(temporaryRoot, 'preview-sources') },
-            });
-            server.stdout.on('data', data => { serverLog = (serverLog + data).slice(-6000); });
-            server.stderr.on('data', data => { serverLog = (serverLog + data).slice(-6000); });
-            children.push(server);
-        }
-        try {
-            await until(async () => (await fetch(origin + '/healthz')).ok, 'Flask startup');
-        } catch (error) {
-            throw new Error(error.message + '\nFlask output:\n' + serverLog);
-        }
-        children.push(spawn(browserPath, [
-            '--headless=new', '--enable-webgl', '--enable-unsafe-swiftshader', '--use-gl=angle', '--use-angle=swiftshader', '--no-first-run', '--no-default-browser-check',
-            '--user-data-dir=' + path.join(temporaryRoot, 'profile'), '--remote-debugging-port=' + debugPort, 'about:blank',
-        ], { windowsHide: true, stdio: 'ignore' }));
-        let target;
-        await until(async () => {
-            target = (await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json()).find(item => item.type === 'page');
-            return !!target;
-        }, 'Chrome startup');
-        socket = new WebSocket(target.webSocketDebuggerUrl);
-        await new Promise((resolve, reject) => { socket.onopen = resolve; socket.onerror = reject; });
-        let id = 0;
-        const pending = new Map(), browserErrors = [];
-        socket.onmessage = ({ data }) => {
-            const message = JSON.parse(data);
-            if (message.method === 'Runtime.exceptionThrown') browserErrors.push(message.params.exceptionDetails);
-            if (pending.has(message.id)) {
-                const { resolve, reject } = pending.get(message.id);
-                pending.delete(message.id);
-                if (message.error) reject(Error(JSON.stringify(message.error))); else resolve(message.result);
-            }
-        };
-        rpc = (method, params = {}) => new Promise((resolve, reject) => {
-            const number = ++id;
-            pending.set(number, { resolve, reject });
-            socket.send(JSON.stringify({ id: number, method, params }));
-        });
-        async function evaluate(expression) {
-            const result = await rpc('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true });
-            if (result.exceptionDetails) throw Error(JSON.stringify(result.exceptionDetails));
-            return result.result.value;
-        }
-        async function click(selector) {
-            const point = await evaluate(`(async () => {
-                const element = document.querySelector(${JSON.stringify(selector)});
-                if (!element || element.matches(':disabled')) throw Error('Cannot click ${selector}');
-                element.scrollIntoView({ block: 'center', behavior: 'instant' });
-                await new Promise(requestAnimationFrame);
-                const rect = element.getBoundingClientRect();
-                return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-            })()`);
-            await rpc('Input.dispatchMouseEvent', { type: 'mousePressed', ...point, button: 'left', clickCount: 1 });
-            await rpc('Input.dispatchMouseEvent', { type: 'mouseReleased', ...point, button: 'left', clickCount: 1 });
-            await evaluate('new Promise(requestAnimationFrame)').catch(() => {});
-        }
-        async function setText(selector, value) {
-            return setInput(selector, value);
-        }
-        async function setInput(selector, value) {
-            return evaluate(`(() => {
-                const element = document.querySelector(${JSON.stringify(selector)});
-                const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value').set;
-                setter.call(element, ${JSON.stringify(value)});
-                element.dispatchEvent(new Event('input', { bubbles: true }));
-                element.dispatchEvent(new Event('change', { bubbles: true }));
-                return element.value;
-            })()`);
-        }
-        async function setFiles(files) {
-            const { root } = await rpc('DOM.getDocument', { depth: -1 });
-            const { nodeId } = await rpc('DOM.querySelector', {
-                nodeId: root.nodeId,
-                selector: '[data-testid=dock-file-input]',
-            });
-            assert(nodeId, 'The workspace upload input is available.');
-            await rpc('DOM.setFileInputFiles', { files, nodeId });
-            await evaluate("document.querySelector('[data-testid=dock-file-input]').dispatchEvent(new Event('change', { bubbles: true }))");
-        }
-
-        await rpc('Runtime.enable');
-        await rpc('Page.enable');
-        await rpc('Emulation.setDeviceMetricsOverride', { width: 1060, height: 1000, deviceScaleFactor: 1, mobile: false });
-        await rpc('Page.navigate', { url: origin + '/' });
-        await until(() => evaluate("document.readyState === 'complete' && !!document.querySelector('[data-testid=tool-card-qrcode]')"), 'redesigned home');
-        await evaluate(`window.toolkitRequests = [];
-            const nativeFetch = window.fetch;
-            window.fetch = async (input, init = {}) => {
-                const url = typeof input === 'string' ? input : input.url;
-                let entry;
-                if (url.startsWith('/api/') || url.startsWith('/process-') || url.startsWith('/white-border')) {
-                    const body = init.body;
-                    const form = body instanceof FormData ? Object.fromEntries([...body.entries()].map(([key, value]) => [key, value instanceof File ? { name: value.name, type: value.type, size: value.size } : value])) : null;
-                    let payload = null;
-                    if (typeof body === 'string') { try { payload = JSON.parse(body); } catch {} }
-                    entry = { url, form, payload, done: false };
-                    window.toolkitRequests.push(entry);
-                }
-                const response = await nativeFetch(input, init);
-                if (entry && response.headers.get('content-type')?.includes('application/json')) entry.response = await response.clone().json();
-                if (entry) { entry.status = response.status; entry.done = true; }
-                return response;
-            };`);
-        await delay(400);
         assert.equal(await evaluate('toolkitRequests.length'), 0, 'Opening the workspace sends no processing requests.');
         assert.equal(await evaluate("document.querySelectorAll('[data-testid=dock-file-input]').length"), 0, 'The empty home has no hidden sample workspace.');
 
@@ -315,7 +179,7 @@ async function until(check, label) {
         // Exercise a tiny original through the Flask job route, then reload its
         // saved-result route and return to it with browser Back.
         const imagePath = path.join(temporaryRoot, 'tiny.png');
-        fs.writeFileSync(imagePath, pngFixture());
+        fs.writeFileSync(imagePath, makeTinyPngFixture());
         await click('[data-testid=brand-home]');
         await click('[data-testid=tool-card-metadata]');
         await until(() => evaluate("location.pathname === '/metadata' && !!document.querySelector('[data-testid=dock-file-input]')"), 'metadata workspace');
@@ -330,7 +194,7 @@ async function until(check, label) {
         assert.equal(await evaluate("document.querySelector('[data-testid=metadata-style-original]').getAttribute('aria-pressed')"), 'true');
         if (process.env.LIVE_PREVIEW_T6_ONLY === '1') {
             const batchPath = path.join(temporaryRoot, 'batch-second.png');
-            fs.writeFileSync(batchPath, pngFixture());
+            fs.writeFileSync(batchPath, makeTinyPngFixture());
             await setFiles([batchPath]);
             await until(() => evaluate("!!document.querySelector('button[aria-label=\"Select batch-second.png\"]') && document.body.innerText.includes('1 / 2')"), 'two-image Metadata batch with its first item selected');
 
@@ -447,7 +311,13 @@ async function until(check, label) {
         await click('[data-testid=metadata-show-colors]');
         await until(() => evaluate("toolkitRequests.some(request => request.url === '/api/previews/metadata' && request.done && request.status === 200 && request.payload?.settings?.overlayStyle === 'card' && request.payload?.settings?.themeTone === 'slate-dark' && request.payload?.settings?.showGpsCoordinates === false && request.payload?.settings?.showColorStrip === false) && document.querySelector('.preview-panel img')?.src.startsWith('blob:')"), 'live Card appearance preview');
         assert.equal(await processingRequests(), 0, 'Design edits do not generate outputs.');
-        assert.equal(fs.readdirSync(path.join(temporaryRoot, 'jobs')).length, 0, 'Live edits do not create saved jobs.');
+        const liveEditMetrics = await (await fetch(origin + '/__test__/preview-metrics')).json();
+        assert.equal(liveEditMetrics.jobs - t6MetricsBefore.jobs, 0, 'Live edits do not create saved jobs.');
+        if (serverOwned) {
+            const jobsRoot = path.join(temporaryRoot, 'jobs');
+            assert(fs.existsSync(jobsRoot), 'The owned Flask server created its isolated job store.');
+            assert.equal(fs.readdirSync(jobsRoot).length, 0, 'Live edits do not create saved jobs in the owned isolated store.');
+        }
         assert.equal(await evaluate("toolkitRequests.filter(request => request.url === '/api/preview-sources').length"), 1, 'Style changes reuse the staged original.');
 
         // A tool switch keeps one remote preview active and resumes the current tool afterward.
@@ -585,7 +455,7 @@ async function until(check, label) {
 
         // A second source owns an independent design; switching sources retains both drafts.
         const secondPath = path.join(temporaryRoot, 'second.png');
-        fs.writeFileSync(secondPath, pngFixture());
+        fs.writeFileSync(secondPath, makeTinyPngFixture());
         await setFiles([secondPath]);
         await until(() => evaluate("!!document.querySelector('button[aria-label=\"Select second.png\"]')"), 'second metadata source');
         await click('button[title="Next image"]');
@@ -770,7 +640,7 @@ async function until(check, label) {
         const oldSameNameSourceId = await evaluate("toolkitRequests.filter(request => request.url === '/api/previews/metadata' && request.payload?.settings?.photoName === 'Same-name old response').at(-1).payload.source_id");
         const sameNamePath = path.join(temporaryRoot, 'same-name', 'tiny.png');
         fs.mkdirSync(path.dirname(sameNamePath), { recursive: true });
-        fs.writeFileSync(sameNamePath, pngFixture());
+        fs.writeFileSync(sameNamePath, makeTinyPngFixture());
         await evaluate(`{
             const previousFetch = window.fetch;
             window.holdSameNameCurrent = true;
@@ -1036,7 +906,7 @@ async function until(check, label) {
         // the 32-color check measures real clustering work, not a tiny image's
         // early return for fewer distinct colors.
         const paletteFixturePath = path.join(temporaryRoot, 'palette-fixture.png');
-        fs.writeFileSync(paletteFixturePath, highColorPngFixture());
+        fs.writeFileSync(paletteFixturePath, makeHighColorPngFixture());
         await setFiles([paletteFixturePath]);
         await until(() => evaluate("!!document.querySelector('button[aria-label=\"Select palette-fixture.png\"]')"), 'high-color Palette fixture in the workspace');
         await evaluate("document.querySelector('button[aria-label=\"Select palette-fixture.png\"]').click()");
@@ -1260,66 +1130,64 @@ async function until(check, label) {
         assert.equal(browserErrors.length, 0, JSON.stringify(browserErrors));
         console.log(`Passed Metadata race/expiry checks, Border geometry matrix (20-value drag p95 ${borderDragP95Ms.toFixed(1)} ms), Metadata title typing-to-paint ${metadataTypingMs.toFixed(1)} ms, Palette drag/32-color cold ${paletteCold32Ms.toFixed(1)} ms/revisit p95 ${paletteWarmSevenP95Ms.toFixed(1)} ms, QR typing-to-paint ${qrTypingMs.toFixed(1)} ms, staged references, output reuse, saved results, and narrow-screen checks.`);
     } finally {
-        if (socket && socket.readyState === WebSocket.OPEN) { rpc('Browser.close').catch(() => {}); await delay(400); socket.close(); }
-        for (const child of children.reverse()) if (child.exitCode === null) child.kill();
-        await delay(400);
-        const resolved = path.resolve(temporaryRoot);
-        assert.equal(path.dirname(resolved), path.resolve(os.tmpdir()));
-        assert(path.basename(resolved).startsWith('image-toolkit-react-browser-'));
-        fs.rmSync(resolved, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        await restorePageInterceptors(context);
     }
-})().catch(error => { console.error(error); process.exitCode = 1; });
-
-function pngFixture() {
-    return rgbPngFixture(17, 13, (x, y) => [x < 17 / 2 ? 240 : 20, y < 13 / 2 ? 40 : 180, 80]);
 }
 
-function highColorPngFixture() {
-    let state = 0x4f1bbcdc;
-    const nextByte = () => {
-        state ^= state << 13;
-        state ^= state >>> 17;
-        state ^= state << 5;
-        state >>>= 0;
-        return state & 0xff;
+function discoverScenarios() {
+    // No selector runs every export in sorted order. New scenario modules live
+    // in tests/browser/*.cjs and export named async functions: scenario<Name>.
+    const browserRoot = path.join(__dirname, 'browser');
+    const modules = fs.readdirSync(browserRoot)
+        .filter(fileName => fileName.endsWith('.cjs') && fileName !== 'harness.cjs')
+        .sort()
+        .map(fileName => ({ name: fileName, exports: require(path.join(browserRoot, fileName)) }));
+    const discovered = new Map();
+    const register = (name, scenario, source) => {
+        if (!/^scenario[A-Z]/.test(name) || typeof scenario !== 'function') return;
+        if (discovered.has(name)) throw Error(`Duplicate browser scenario export ${name} in ${source} and ${discovered.get(name).source}.`);
+        discovered.set(name, { scenario, source });
     };
-    return rgbPngFixture(256, 256, () => [nextByte(), nextByte(), nextByte()]);
+    register('scenarioFullJourney', scenarioFullJourney, 'tests/qr_code_browser.cjs');
+    for (const module of modules) {
+        for (const [name, scenario] of Object.entries(module.exports)) register(name, scenario, module.name);
+    }
+    return [...discovered.entries()]
+        .map(([name, details]) => [name, details.scenario])
+        .sort(([left], [right]) => left.localeCompare(right));
 }
 
-function rgbPngFixture(width, height, colorAt) {
-    const zlib = require('node:zlib');
-    const pixels = Buffer.alloc((width * 3 + 1) * height);
-    for (let y = 0; y < height; y++) {
-        const row = y * (width * 3 + 1);
-        pixels[row] = 0;
-        for (let x = 0; x < width; x++) {
-            const [red, green, blue] = colorAt(x, y);
-            pixels[row + 1 + x * 3] = red;
-            pixels[row + 2 + x * 3] = green;
-            pixels[row + 3 + x * 3] = blue;
-        }
+function selectScenarios(args, scenarios) {
+    if (args.length === 0) return scenarios;
+    if (args.length === 1 && args[0] === '--list') return [];
+    let requested;
+    if (args.length === 2 && args[0] === '--scenario') requested = args[1];
+    else if (args.length === 1 && args[0].startsWith('--scenario=')) requested = args[0].slice('--scenario='.length);
+    else throw Error('Usage: node tests/qr_code_browser.cjs [--scenario scenarioName | --list]');
+    if (requested === 'all') return scenarios;
+    const selected = scenarios.find(([name]) => name === requested || name === `scenario${requested[0]?.toUpperCase()}${requested.slice(1)}`);
+    if (!selected) throw Error(`Unknown browser scenario: ${requested}. Use --list to show available names.`);
+    return [selected];
+}
+
+async function main(args = process.argv.slice(2)) {
+    const scenarios = discoverScenarios();
+    if (args.length === 1 && args[0] === '--list') {
+        for (const [name] of scenarios) console.log(name);
+        return;
     }
-    const crcTable = Array.from({ length: 256 }, (_, n) => {
-        let c = n;
-        for (let k = 0; k < 8; k++) c = (c & 1) ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
-        return c >>> 0;
-    });
-    const crc32 = buffer => {
-        let crc = 0xffffffff;
-        for (const byte of buffer) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
-        return (crc ^ 0xffffffff) >>> 0;
-    };
-    const chunk = (type, data) => {
-        const typeData = Buffer.from(type);
-        const length = Buffer.alloc(4); length.writeUInt32BE(data.length);
-        const checksum = Buffer.alloc(4); checksum.writeUInt32BE(crc32(Buffer.concat([typeData, data])));
-        return Buffer.concat([length, typeData, data, checksum]);
-    };
-    const ihdr = Buffer.alloc(13);
-    ihdr.writeUInt32BE(width, 0); ihdr.writeUInt32BE(height, 4);
-    ihdr[8] = 8; ihdr[9] = 2;
-    return Buffer.concat([
-        Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-        chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(pixels)), chunk('IEND', Buffer.alloc(0)),
-    ]);
+    const selected = selectScenarios(args, scenarios);
+    for (const [name, scenario] of selected) {
+        console.log(`Running ${name}`);
+        await runBrowserScenario(name, scenario);
+    }
+}
+
+module.exports = {
+    ...workspace,
+    scenarioFullJourney,
+};
+
+if (require.main === module) {
+    main().catch(error => { console.error(error); process.exitCode = 1; });
 }

@@ -4,9 +4,12 @@ from processing_scripts.metadata_renderers import MetadataRenderOptions
 from processing_scripts.helpers import *
 import os
 import uuid
-from Pylette import extract_colors
 from PIL import Image, ImageOps
-from processing_scripts.color_palette import extract_dominant_palette, palette_color_samples
+from processing_scripts.color_palette import (
+    extract_colors,
+    extract_dominant_palette,
+    palette_color_samples,
+)
 
 
 def process_color_palette(file, num_colors, upload_folder):
@@ -83,7 +86,6 @@ def process_metadata_overlay_path(
     longitude = to_float(form.get('longitude'))
     photo_title = form.get('photoName')
     aspect_ratio = form.get('aspectRatio', 'Default')
-    print(f"Address: {address}, Latitude: {latitude}, Longitude: {longitude}, Photo Title: {photo_title}, Aspect Ratio: {aspect_ratio}")
 
     # Get the coordinates from the address if provided otherwise just use lat/long
     if latitude is None or longitude is None:
@@ -118,51 +120,46 @@ def process_metadata_overlay_path(
     else:
         print_aspect_ratio = None
 
-    # Now that we have all of the fields in the desired format we can start working on the metadata overlay
-    try:
-        render_options = MetadataRenderOptions.from_mapping(form)
-        if prepared_metadata is None:
-            processed_image = process_image(
-                image_path,
-                latitude=latitude,
-                longitude=longitude,
-                photo_title=photo_title,
-                print_aspect_ratio=print_aspect_ratio,
-                local_save=False,
-                render_options=render_options,
-                location_label=address,
-                original_filename=original_filename,
-            )
-        else:
-            with Image.open(image_path) as source:
-                photo = ImageOps.exif_transpose(source)
-                photo.load()
-            metadata = apply_location_to_metadata(prepared_metadata, latitude, longitude)
-            if prepared_palette is None and render_options.show_color_strip:
-                if render_options.style == "original":
-                    prepared_palette = extract_colors(
-                        image=image_path,
-                        palette_size=min(7, photo.width * photo.height),
-                    )
-                else:
-                    prepared_palette = extract_dominant_palette(photo, 6)
-            processed_image = process_prepared_image(
-                photo,
-                metadata,
-                prepared_palette if render_options.show_color_strip else None,
-                photo_title=photo_title,
-                location_label=address,
-                original_filename=original_filename,
-                print_aspect_ratio=print_aspect_ratio,
-                render_options=render_options,
-            )
+    # Now that all fields are normalized, render the metadata overlay.
+    render_options = MetadataRenderOptions.from_mapping(form)
+    if prepared_metadata is None:
+        processed_image = process_image(
+            image_path,
+            latitude=latitude,
+            longitude=longitude,
+            photo_title=photo_title,
+            print_aspect_ratio=print_aspect_ratio,
+            local_save=False,
+            render_options=render_options,
+            location_label=address,
+            original_filename=original_filename,
+        )
+    else:
+        with Image.open(image_path) as source:
+            photo = ImageOps.exif_transpose(source)
+            photo.load()
+        metadata = apply_location_to_metadata(prepared_metadata, latitude, longitude)
+        if prepared_palette is None and render_options.show_color_strip:
+            if render_options.style == "original":
+                prepared_palette = extract_colors(
+                    image=image_path,
+                    palette_size=min(7, photo.width * photo.height),
+                )
+            else:
+                prepared_palette = extract_dominant_palette(photo, 6)
+        processed_image = process_prepared_image(
+            photo,
+            metadata,
+            prepared_palette if render_options.show_color_strip else None,
+            photo_title=photo_title,
+            location_label=address,
+            original_filename=original_filename,
+            print_aspect_ratio=print_aspect_ratio,
+            render_options=render_options,
+        )
 
-        # Save the processed image to return
-        processed_image_filename = f"processed_{filename}"
-        processed_image_path = os.path.join(upload_folder, processed_image_filename)
-        processed_image.save(processed_image_path, quality=100, optimize=True, progressive=True)
+    processed_image_filename = f"processed_{filename}"
+    processed_image_path = os.path.join(upload_folder, processed_image_filename)
+    processed_image.save(processed_image_path, quality=100, optimize=True, progressive=True)
 
-        return processed_image_path
-    except Exception as e:
-        print("Error during image processing:", e)
-        raise
+    return processed_image_path
