@@ -5,9 +5,10 @@ import os
 from pathlib import Path
 import secrets
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, abort, jsonify, render_template, request
 from livereload import Server
 from werkzeug.exceptions import RequestEntityTooLarge
+from werkzeug.utils import safe_join
 
 from routers.jobs import create_jobs_blueprint
 from routers.location import create_location_blueprint
@@ -35,8 +36,9 @@ logging.basicConfig(
 def create_app(config: dict | None = None, *, serves_requests: bool | None = None) -> Flask:
     overrides = config or {}
     project_root = Path(overrides.get("PROJECT_ROOT", PROJECT_ROOT)).resolve()
-    configured_upload_root = overrides.get("TOOLKIT_UPLOAD_ROOT", upload_root())
-    upload_directory = Path(configured_upload_root).resolve()
+    configured_upload_root = overrides.get("TOOLKIT_UPLOAD_ROOT", upload_root(project_root))
+    configured_upload_directory = Path(configured_upload_root).expanduser().absolute()
+    upload_directory = configured_upload_directory.resolve()
     job_store_directory = Path(
         overrides.get(
             "TOOLKIT_JOB_STORE",
@@ -63,6 +65,7 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
         SECRET_KEY=overrides.get("SECRET_KEY", os.getenv("SECRET_KEY") or secrets.token_hex(32)),
         PROJECT_ROOT=str(project_root),
         TOOLKIT_UPLOAD_ROOT=str(upload_directory),
+        TOOLKIT_UPLOAD_ROOT_CONFIGURED=str(configured_upload_directory),
         TOOLKIT_JOB_STORE=str(job_store_directory),
         TOOLKIT_PREVIEW_ROOT=str(preview_source_directory),
         TOOLKIT_PREVIEW_TTL_SECONDS=int(
@@ -158,6 +161,68 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
     app.register_blueprint(create_previews_blueprint(runtime))
     app.register_blueprint(create_palette_blueprint(runtime))
     app.register_blueprint(create_qr_blueprint(runtime))
+
+    @app.before_request
+    def exclude_private_uploads_from_static():
+        if request.endpoint != "static":
+            return None
+        filename = (request.view_args or {}).get("filename")
+        if not isinstance(filename, str):
+            abort(404)
+        static_root = Path(app.static_folder).absolute()
+        candidate = safe_join(str(static_root), filename)
+        if candidate is None:
+            abort(404)
+
+        candidate_path = Path(candidate).absolute()
+        public_ui_root = static_root / "ui"
+        try:
+            candidate_path.relative_to(public_ui_root)
+        except ValueError:
+            abort(404)
+
+        current_path = candidate_path
+        while current_path != static_root.parent:
+            if current_path.is_symlink():
+                abort(404)
+            if current_path == static_root:
+                break
+            current_path = current_path.parent
+
+        candidate_paths = (candidate_path, candidate_path.resolve(strict=False))
+        private_roots = (
+            Path(app.config["TOOLKIT_UPLOAD_ROOT_CONFIGURED"]).absolute(),
+            Path(app.config["TOOLKIT_UPLOAD_ROOT"]).resolve(strict=False),
+            Path(app.config["TOOLKIT_JOB_STORE"]).resolve(strict=False),
+            Path(app.config["TOOLKIT_PREVIEW_ROOT"]).resolve(strict=False),
+        )
+        for candidate_path in candidate_paths:
+            for upload_path in private_roots:
+                try:
+                    candidate_path.relative_to(upload_path)
+                except ValueError:
+                    continue
+                abort(404)
+        return None
+
+    @app.after_request
+    def private_result_delivery_headers(response):
+        if request.endpoint in {
+            "pages.job_asset",
+            "jobs.download_file",
+            "jobs.download_all_files",
+        }:
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["X-Content-Type-Options"] = "nosniff"
+        if (
+            request.endpoint == "static"
+            and request.method in {"GET", "HEAD"}
+            and response.status_code in {200, 206}
+        ):
+            filename = (request.view_args or {}).get("filename")
+            if isinstance(filename, str) and filename.startswith("ui/") and filename.endswith(".js"):
+                response.headers["Content-Type"] = "text/javascript; charset=utf-8"
+        return response
 
     if str(app.config["TOOLKIT_TEST_METRICS"]).lower() in {"1", "true"}:
         app.register_blueprint(create_test_metrics_blueprint(runtime))

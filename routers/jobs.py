@@ -1,6 +1,6 @@
 """Metadata and border job submission, status, and download routes."""
 
-from flask import Blueprint, jsonify, redirect, request, send_file, send_from_directory, url_for
+from flask import Blueprint, jsonify, redirect, request, send_file, url_for
 
 from models.commands import (
     parse_batch_metadata_payload,
@@ -122,15 +122,14 @@ def create_jobs_blueprint(runtime):
     def download_file(job_id: str, filename: str):
         try:
             job = runtime.job_results.for_download(job_id)
+            if job is None:
+                return redirect(url_for("pages.home"))
+            artifact = runtime.job_results.artifact_path(job, filename, role="output")
         except JobArtifactsExpired:
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
-        if job is None:
-            return redirect(url_for("pages.home"))
-        return send_from_directory(
-            str(runtime.upload_root / job_id),
-            filename,
-            as_attachment=True,
-        )
+        if artifact is None:
+            return jsonify({"error": "Result not found"}), 404
+        return send_file(artifact, as_attachment=True)
 
     @jobs.get("/download-all/<job_id>")
     def download_all_files(job_id: str):
@@ -140,9 +139,12 @@ def create_jobs_blueprint(runtime):
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
         if job is None:
             return redirect(url_for("pages.home"))
-        if not job.get("outputs", []):
+        if job.get("status") != "succeeded" or not job.get("outputs", []):
             return redirect(url_for("pages.results_page", job_id=job_id))
-        archive = runtime.job_results.archive(job_id, job)
+        try:
+            archive = runtime.job_results.archive(job_id, job)
+        except JobArtifactsExpired:
+            return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
         return send_file(
             archive,
             mimetype="application/zip",

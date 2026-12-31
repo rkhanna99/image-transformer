@@ -8,11 +8,14 @@ import shutil
 
 
 logger = logging.getLogger(__name__)
-_DEFAULT_ROOT = Path(__file__).resolve().parents[1] / "static" / "uploads" / "jobs"
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
-def upload_root() -> Path:
-    return Path(os.environ.get("TOOLKIT_UPLOAD_ROOT", _DEFAULT_ROOT)).resolve()
+def upload_root(project_root: Path | None = None) -> Path:
+    configured_root = os.environ.get("TOOLKIT_UPLOAD_ROOT")
+    if configured_root is None:
+        configured_root = str(Path(project_root or _PROJECT_ROOT) / "data" / "artifacts" / "jobs")
+    return Path(configured_root).expanduser().resolve()
 
 
 def clear_job_uploads(root: Path) -> None:
