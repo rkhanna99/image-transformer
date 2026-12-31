@@ -1,6 +1,11 @@
 import { useState } from "react";
 import { submitBorderBatch } from "../../lib/toolkitApi";
 import { fingerprint } from "../../lib/fingerprint";
+import {
+  canFallbackToDirectUpload,
+  withSourceHolds,
+  WorkspaceSourceRemovedError,
+} from "../../workspace/stagedSources";
 import type { ProcessingJob, WorkspaceImage } from "../../types/toolkit";
 
 interface UseBorderGenerationOptions {
@@ -33,60 +38,71 @@ export function useBorderFeature({
     if (!chosen.length) return;
     setBusy(true);
     setMessage("");
-    const stagedIds = await Promise.all(
-      chosen.map(async (source) => {
-        if (source.previewSourceId) return source.previewSourceId;
-        try {
-          return await ensurePreviewSource(source);
-        } catch {
-          return null;
-        }
-      }),
-    );
-    const buildSubmission = () => {
-      const files: File[] = [];
-      const sourceIds = chosen.map((source, index) => {
-        const sourceId = stagedIds[index];
-        if (sourceId) return sourceId;
-        files.push(source.file);
-        return null;
-      });
-      return {
-        files,
-        payload: {
-          clientImageIds: chosen.map((source) => source.id),
-          sourceIds,
-          borderSize,
-          aspectRatio: borderRatio,
-        },
-      };
-    };
-    let releaseHolds: Array<() => void> = [];
     try {
-      const submit = () => {
-        releaseHolds = [...new Set(stagedIds.filter((value): value is string => !!value))].map(
-          (sourceId) => retainPreviewSource(sourceId),
-        );
-        const submission = buildSubmission();
-        return submitBorderBatch(submission.files, submission.payload);
+      const stagedIds: Array<string | null> = [];
+      for (const source of chosen) {
+        if (source.previewSourceId) {
+          stagedIds.push(source.previewSourceId);
+          continue;
+        }
+        try {
+          const sourceId = await ensurePreviewSource(source);
+          if (!sourceId) throw new WorkspaceSourceRemovedError();
+          stagedIds.push(sourceId);
+        } catch (error) {
+          if (!canFallbackToDirectUpload(error)) throw error;
+          stagedIds.push(null);
+        }
+      }
+
+      const buildSubmission = (sourceIds: readonly (string | null)[]) => {
+        const files: File[] = [];
+        sourceIds.forEach((sourceId, index) => {
+          if (!sourceId) files.push(chosen[index].file);
+        });
+        return {
+          files,
+          payload: {
+            clientImageIds: chosen.map((source) => source.id),
+            sourceIds: [...sourceIds],
+            borderSize,
+            aspectRatio: borderRatio,
+          },
+        };
       };
-      let job: ProcessingJob;
-      try {
-        job = await submit();
-      } catch (error) {
-        if ((error as { status?: number }).status !== 404) throw error;
-        releaseHolds.forEach((release) => release());
-        releaseHolds = [];
-        for (let index = 0; index < chosen.length; index += 1) {
-          if (!stagedIds[index]) continue;
+      const sourceByHandle = new Map<string, WorkspaceImage>();
+      stagedIds.forEach((sourceId, index) => {
+        if (sourceId && !sourceByHandle.has(sourceId)) sourceByHandle.set(sourceId, chosen[index]);
+      });
+      const refreshSources = async (sourceIds: readonly (string | null)[]) => {
+        const replacements = new Map<string, string | null>();
+        for (const sourceId of new Set(sourceIds.filter((id): id is string => !!id))) {
+          const source = sourceByHandle.get(sourceId);
+          if (!source) {
+            replacements.set(sourceId, null);
+            continue;
+          }
           try {
-            stagedIds[index] = await ensurePreviewSource(chosen[index], true);
-          } catch {
-            stagedIds[index] = null;
+            const replacement = await ensurePreviewSource(source, true);
+            if (!replacement) throw new WorkspaceSourceRemovedError();
+            replacements.set(sourceId, replacement);
+          } catch (error) {
+            if (!canFallbackToDirectUpload(error)) throw error;
+            replacements.set(sourceId, null);
           }
         }
-        job = await submit();
-      }
+        return sourceIds.map((sourceId) => (sourceId ? replacements.get(sourceId) ?? null : null));
+      };
+
+      const job: ProcessingJob = await withSourceHolds(
+        stagedIds,
+        retainPreviewSource,
+        (sourceIds) => {
+          const submission = buildSubmission(sourceIds);
+          return submitBorderBatch(submission.files, submission.payload);
+        },
+        refreshSources,
+      );
       await startJob(
         job,
         "border",
@@ -98,8 +114,6 @@ export function useBorderFeature({
     } catch (error) {
       setBusy(false);
       setMessage(error instanceof Error ? error.message : "Border generation failed.");
-    } finally {
-      releaseHolds.forEach((release) => release());
     }
   };
   const reset = () => {
