@@ -112,11 +112,12 @@ def create_jobs_blueprint(runtime):
     def job_status(job_id: str):
         try:
             job = runtime.job_results.status(job_id)
+            payload = serialize_job(job, runtime.job_results)
         except JobNotFound:
             return jsonify({"error": "Job not found"}), 404
         except JobArtifactsExpired:
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
-        return jsonify(serialize_job(job))
+        return jsonify(payload)
 
     @jobs.get("/download/<job_id>/<filename>")
     def download_file(job_id: str, filename: str):
@@ -129,7 +130,10 @@ def create_jobs_blueprint(runtime):
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
         if artifact is None:
             return jsonify({"error": "Result not found"}), 404
-        return send_file(artifact, as_attachment=True)
+        try:
+            return send_file(artifact, as_attachment=True)
+        except FileNotFoundError:
+            return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
 
     @jobs.get("/download-all/<job_id>")
     def download_all_files(job_id: str):
@@ -145,11 +149,27 @@ def create_jobs_blueprint(runtime):
             archive = runtime.job_results.archive(job_id, job)
         except JobArtifactsExpired:
             return jsonify({"error": _EXPIRED_ARTIFACTS_MESSAGE}), 410
-        return send_file(
-            archive,
-            mimetype="application/zip",
-            as_attachment=True,
-            download_name=f"processed_images_{job_id}.zip",
-        )
+        try:
+            archive.seek(0, 2)
+            archive_size = archive.tell()
+            archive.seek(0)
+            response = send_file(
+                archive,
+                mimetype="application/zip",
+                as_attachment=True,
+                download_name=f"processed_images_{job_id}.zip",
+                conditional=False,
+            )
+            response.content_length = archive_size
+            response.make_conditional(
+                request.environ,
+                accept_ranges=True,
+                complete_length=archive_size,
+            )
+        except BaseException:
+            archive.close()
+            raise
+        response.call_on_close(archive.close)
+        return response
 
     return jobs
