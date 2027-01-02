@@ -34,7 +34,12 @@ def job_asset(job_id: str, filename: str):
         }), 410
     if artifact is None:
         return jsonify({"error": "Result not found"}), 404
-    return send_file(artifact)
+    try:
+        return send_file(artifact)
+    except FileNotFoundError:
+        return jsonify({
+            "error": "These job files are no longer available. Upload the original and generate again."
+        }), 410
 
 
 def frontend_shell():

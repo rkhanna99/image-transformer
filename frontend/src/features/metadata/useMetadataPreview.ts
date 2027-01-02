@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { requestMetadataPreview } from "../../lib/toolkitApi";
+import { parseRatioDraft } from "../../lib/ratio";
 import { metadataFingerprint, metadataPayload } from "./metadataPayload";
 import type { PreviewScheduler } from "../../workspace/usePreviewScheduler";
 import type {
@@ -100,6 +101,14 @@ export function useMetadataPreview({
     }
 
     const key = metadataFingerprint(source.id, source.metadataDraft);
+    const parsedRatio = parseRatioDraft(source.metadataDraft.aspectRatio);
+    if (parsedRatio.state !== "ready") {
+      previousDraft.current = { sourceId: source.id, draft: source.metadataDraft };
+      setPreview(null);
+      setPending(false);
+      setError("");
+      return;
+    }
     const cached = cache.current.get(key);
     if (cached) {
       cache.current.delete(key);
@@ -245,7 +254,7 @@ export function useMetadataPreview({
       if (scheduler.dispatchers.current.metadata === renderNext)
         delete scheduler.dispatchers.current.metadata;
     };
-  }, [tool, pathname, selected, selectedSource?.metadataDraft]);
+  }, [tool, pathname, selected, selectedSource?.metadataDraft, clearSource]);
 
   return { preview, pending, error, cache, clearSource };
 }

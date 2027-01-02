@@ -1,4 +1,5 @@
 import { GenerateActions, RatioSelect } from "../../components/ToolControls";
+import { isRatioSendable } from "../../lib/ratio";
 import type { MetadataDraft, MetadataStyle, WorkspaceImage } from "../../types/toolkit";
 import type { AddressLookupState } from "./types";
 import { METADATA_STYLES } from "./metadataOptions";
@@ -167,7 +168,9 @@ export function MetadataSettingsPanel({
           <label className="field-label">
             Print ratio
             <RatioSelect
+              key={selectedSource.id}
               value={selectedSource.metadataDraft.aspectRatio}
+              testId="metadata-ratio"
               onChange={(value) => onDraftChange("aspectRatio", value)}
             />
           </label>
@@ -180,7 +183,7 @@ export function MetadataSettingsPanel({
           </p>
           <GenerateActions
             busy={busy}
-            disabled={!imageCount}
+            disabled={!imageCount || !isRatioSendable(selectedSource.metadataDraft.aspectRatio)}
             one={onGenerateSelected}
             all={onGenerateAll}
           />

@@ -45,6 +45,18 @@ def _configured_path(
     return Path(value).expanduser().resolve()
 
 
+def _configured_preview_path(
+    name: str,
+    default: str | Path,
+    overrides: Mapping[str, object] | None,
+) -> Path:
+    """Resolve parent aliases while preserving a final symlink for validation."""
+    value = Path(_configured_value(name, default, overrides)).expanduser()
+    if not value.is_absolute():
+        value = Path.cwd() / value
+    return value.parent.resolve(strict=False) / value.name
+
+
 def _configured_int(
     name: str,
     default: int,
@@ -89,7 +101,7 @@ def runtime_settings_from_environment(
         project_root=project_root,
         upload_root=Path(configured_upload_root).expanduser().resolve(),
         job_store_root=_configured_path("TOOLKIT_JOB_STORE", job_store_default, overrides),
-        preview_source_root=_configured_path("TOOLKIT_PREVIEW_ROOT", preview_default, overrides),
+        preview_source_root=_configured_preview_path("TOOLKIT_PREVIEW_ROOT", preview_default, overrides),
         preview_ttl_seconds=_configured_int(
             "TOOLKIT_PREVIEW_TTL_SECONDS", RuntimeSettings.preview_ttl_seconds, overrides
         ),

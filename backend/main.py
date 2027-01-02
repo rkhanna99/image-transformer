@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from fastapi import APIRouter, FastAPI
 from starlette.types import Lifespan
 
+from backend.api.errors import install_error_handlers
 from backend.config import (
     LifecycleMode,
     coerce_lifecycle_mode,
@@ -44,6 +45,7 @@ def create_app(
     app.state.runtime_settings = runtime_settings
     app.state.lifecycle_mode = lifecycle_mode
     app.state.test_metrics_enabled = test_metrics_enabled()
+    install_error_handlers(app)
     for router in routers or ():
         app.include_router(router)
     return app

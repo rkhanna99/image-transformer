@@ -1,9 +1,11 @@
 """Job status and generated artifact lookups."""
 
-from io import BytesIO
 from pathlib import Path
 import re
-from typing import Any
+import shutil
+import stat
+import tempfile
+from typing import Any, BinaryIO
 import zipfile
 
 from services.job_queue import JobQueue
@@ -11,6 +13,7 @@ from services.job_store import JobStore
 
 
 _JOB_ID_PATTERN = re.compile(r"[0-9a-f]{32}\Z")
+DEFAULT_ARCHIVE_SPOOL_THRESHOLD = 8 * 1024 * 1024
 
 
 class JobNotFound(Exception):
@@ -22,10 +25,20 @@ class JobArtifactsExpired(Exception):
 
 
 class JobResultsService:
-    def __init__(self, job_store: JobStore, job_queue: JobQueue, upload_root: Path):
+    def __init__(
+        self,
+        job_store: JobStore,
+        job_queue: JobQueue,
+        upload_root: Path,
+        *,
+        archive_spool_threshold: int = DEFAULT_ARCHIVE_SPOOL_THRESHOLD,
+    ):
+        if type(archive_spool_threshold) is not int or archive_spool_threshold < 1:
+            raise ValueError("archive_spool_threshold must be a positive integer")
         self.job_store = job_store
         self.job_queue = job_queue
         self.upload_root = upload_root
+        self.archive_spool_threshold = archive_spool_threshold
 
     def status(self, job_id: str) -> dict[str, Any]:
         if not self._canonical_job_id(job_id):
@@ -45,7 +58,7 @@ class JobResultsService:
         self._require_artifacts(job)
         return job
 
-    def archive(self, job_id: str, job: dict[str, Any]) -> BytesIO:
+    def archive(self, job_id: str, job: dict[str, Any]) -> BinaryIO:
         if (
             not self._canonical_job_id(job_id)
             or job.get("id") != job_id
@@ -62,18 +75,68 @@ class JobResultsService:
             filename = item.get("output_filename") if isinstance(item, dict) else None
             if not self._canonical_basename(filename) or filename in seen:
                 raise JobArtifactsExpired(job_id)
-            path = self._checked_file(job_id, filename)
-            if path is None:
-                raise JobArtifactsExpired(job_id)
+            try:
+                path = self._checked_file(job_id, filename)
+            except FileNotFoundError as exc:
+                raise JobArtifactsExpired(job_id) from exc
             seen.add(filename)
             resolved_members.append((path, filename))
 
-        output = BytesIO()
-        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-            for path, filename in resolved_members:
-                archive.write(path, arcname=filename)
-        output.seek(0)
-        return output
+        output = tempfile.SpooledTemporaryFile(
+            max_size=self.archive_spool_threshold,
+            mode="w+b",
+        )
+        try:
+            with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                for path, filename in resolved_members:
+                    try:
+                        info = zipfile.ZipInfo.from_file(path, arcname=filename)
+                        source = path.open("rb")
+                    except FileNotFoundError as exc:
+                        raise JobArtifactsExpired(job_id) from exc
+                    info.compress_type = archive.compression
+                    with source, archive.open(info, "w") as member:
+                        shutil.copyfileobj(source, member, length=64 * 1024)
+            output.seek(0)
+            return output
+        except BaseException:
+            output.close()
+            raise
+
+    def resolve_preview(
+        self,
+        job: dict[str, Any],
+        output: dict[str, Any],
+    ) -> tuple[str, Path]:
+        """Return the checked preview member, or its checked output fallback."""
+        job_id = job.get("id")
+        outputs = job.get("outputs", [])
+        if (
+            not self._canonical_job_id(job_id)
+            or job.get("status") != "succeeded"
+            or not isinstance(outputs, list)
+            or not isinstance(output, dict)
+            or output not in outputs
+        ):
+            raise JobArtifactsExpired(job_id)
+
+        output_filename = output.get("output_filename")
+        if not self._canonical_basename(output_filename):
+            raise JobArtifactsExpired(job_id)
+        try:
+            output_path = self._checked_file(job_id, output_filename)
+        except (FileNotFoundError, JobArtifactsExpired) as exc:
+            raise JobArtifactsExpired(job_id) from exc
+
+        preview_filename = output.get("preview_filename")
+        if not self._canonical_basename(preview_filename):
+            return output_filename, output_path
+        if preview_filename == output_filename:
+            return output_filename, output_path
+        try:
+            return preview_filename, self._checked_file(job_id, preview_filename)
+        except FileNotFoundError:
+            return output_filename, output_path
 
     def artifact_path(self, job: dict[str, Any], filename: str, *, role: str) -> Path | None:
         """Resolve one successful, exactly declared result member from a loaded manifest."""
@@ -89,35 +152,55 @@ class JobResultsService:
         if not isinstance(outputs, list):
             return None
 
-        declared = False
+        declared_output: dict[str, Any] | None = None
+        declared_preview: dict[str, Any] | None = None
         for item in outputs:
             if not isinstance(item, dict):
                 continue
             output_filename = item.get("output_filename")
-            if role == "output":
-                members = (output_filename,)
-            else:
-                preview_filename = item.get("preview_filename")
-                if not self._canonical_basename(preview_filename):
-                    preview_filename = output_filename
-                members = (output_filename, preview_filename)
-            if any(self._canonical_basename(member) and member == filename for member in members):
-                declared = True
+            if self._canonical_basename(output_filename) and output_filename == filename:
+                declared_output = item
+                break
+            preview_filename = item.get("preview_filename")
+            if (
+                role == "inline"
+                and self._canonical_basename(preview_filename)
+                and preview_filename == filename
+            ):
+                declared_preview = item
                 break
 
-        if not declared:
+        if declared_output is None and declared_preview is None:
             return None
-        path = self._checked_file(job_id, filename)
-        if path is None:
-            raise JobArtifactsExpired(job_id)
-        return path
+
+        try:
+            if declared_preview is not None:
+                return self.resolve_preview(job, declared_preview)[1]
+            return self._checked_file(job_id, filename)
+        except FileNotFoundError as exc:
+            raise JobArtifactsExpired(job_id) from exc
 
     def artifacts_expired(self, job: dict[str, Any]) -> bool:
-        return (
-            job.get("status") == "succeeded"
-            and bool(job.get("outputs"))
-            and not (self.upload_root / job.get("id", "")).is_dir()
-        )
+        if job.get("status") != "succeeded":
+            return False
+        outputs = job.get("outputs", [])
+        if not outputs:
+            return False
+        job_id = job.get("id")
+        if not self._canonical_job_id(job_id) or not isinstance(outputs, list):
+            return True
+
+        seen = set()
+        for item in outputs:
+            filename = item.get("output_filename") if isinstance(item, dict) else None
+            if not self._canonical_basename(filename) or filename in seen:
+                return True
+            seen.add(filename)
+            try:
+                self._checked_file(job_id, filename)
+            except (FileNotFoundError, JobArtifactsExpired):
+                return True
+        return False
 
     def _require_artifacts(self, job: dict[str, Any]) -> None:
         if self.artifacts_expired(job):
@@ -138,22 +221,24 @@ class JobResultsService:
             and "\\" not in filename
         )
 
-    def _checked_file(self, job_id: str, filename: str) -> Path | None:
+    def _checked_file(self, job_id: str, filename: str) -> Path:
         if not self._canonical_job_id(job_id) or not self._canonical_basename(filename):
-            return None
-        root = self.upload_root.resolve()
+            raise JobArtifactsExpired(job_id)
+        root = self.upload_root.resolve(strict=True)
         job_directory = root / job_id
-        if job_directory.is_symlink() or not job_directory.is_dir():
-            return None
+        directory_info = job_directory.lstat()
+        if stat.S_ISLNK(directory_info.st_mode) or not stat.S_ISDIR(directory_info.st_mode):
+            raise JobArtifactsExpired(job_id)
+        resolved_directory = job_directory.resolve(strict=True)
         try:
-            resolved_directory = job_directory.resolve(strict=True)
             resolved_directory.relative_to(root)
-            path = job_directory / filename
-            if path.is_symlink() or not path.is_file():
-                return None
-            resolved_path = path.resolve(strict=True)
-            if resolved_path.parent != resolved_directory:
-                return None
-            return resolved_path
-        except (OSError, RuntimeError, ValueError):
-            return None
+        except ValueError as exc:
+            raise JobArtifactsExpired(job_id) from exc
+        path = job_directory / filename
+        file_info = path.lstat()
+        if stat.S_ISLNK(file_info.st_mode) or not stat.S_ISREG(file_info.st_mode):
+            raise JobArtifactsExpired(job_id)
+        resolved_path = path.resolve(strict=True)
+        if resolved_path.parent != resolved_directory:
+            raise JobArtifactsExpired(job_id)
+        return resolved_path

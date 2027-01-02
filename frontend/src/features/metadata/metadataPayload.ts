@@ -1,4 +1,4 @@
-import { RATIO_OPTIONS } from "../../components/ToolControls";
+import { parseRatioDraft } from "../../lib/ratio";
 import type { MetadataDraft, MetadataSubmission } from "../../types/toolkit";
 
 export function metadataFingerprint(sourceId: string, draft: MetadataDraft) {
@@ -8,11 +8,13 @@ export function metadataFingerprint(sourceId: string, draft: MetadataDraft) {
 export function metadataPayload(
   settings: MetadataDraft & { clientImageId: string; sourceId?: string; fileIndex?: number },
 ): MetadataSubmission {
-  const ratio = settings.aspectRatio;
-  const custom = !RATIO_OPTIONS.slice(0, -1).includes(ratio);
+  const parsed = parseRatioDraft(settings.aspectRatio);
+  if (parsed.state !== "ready") throw new Error(parsed.message);
+  const custom = parsed.kind === "custom";
+  const ratio = parsed.value;
   return {
     ...settings,
-    aspectRatio: custom ? "Custom" : ratio === "Default" ? "DEFAULT" : ratio,
+    aspectRatio: custom ? "Custom" : parsed.kind === "default" ? "DEFAULT" : ratio,
     customAspectRatio: custom ? ratio : null,
   };
 }

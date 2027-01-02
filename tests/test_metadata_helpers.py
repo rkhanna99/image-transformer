@@ -1,9 +1,10 @@
 import tempfile
 import unittest
 from pathlib import Path
+import json
 
 import piexif
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageOps
 from PIL.TiffImagePlugin import IFDRational
 
 from processing_scripts.helpers import (
@@ -12,7 +13,53 @@ from processing_scripts.helpers import (
 )
 
 
+BORDER_GEOMETRY = json.loads(
+    (Path(__file__).parent / "fixtures" / "border_geometry.json").read_text()
+)["vectors"]
+
+
 class TestMetadataHelpers(unittest.TestCase):
+    def test_border_geometry_matches_shared_vectors_without_resampling(self):
+        for vector in BORDER_GEOMETRY:
+            with self.subTest(vector=vector["name"]):
+                raw_width, raw_height = vector["source_size"]
+                source = Image.new("RGB", (raw_width, raw_height))
+                for y in range(raw_height):
+                    for x in range(raw_width):
+                        source.putpixel((x, y), (x * 11 % 256, y * 13 % 256, (x + y) * 7 % 256))
+                source.putpixel((0, 0), (255, 0, 0))
+                if "exif_orientation" in vector:
+                    exif = Image.Exif()
+                    exif[274] = vector["exif_orientation"]
+                    source.info["exif"] = exif.tobytes()
+
+                oriented = ImageOps.exif_transpose(source)
+                self.assertEqual(list(oriented.size), vector["oriented_size"])
+                result = create_simple_border(
+                    source,
+                    tuple(vector["resolved_ratio"]),
+                    vector["border_percent"],
+                )
+
+                self.assertEqual(list(result.size), vector["output_size"])
+                x, y, width, height = vector["photo_bounds"]
+                self.assertIsNone(
+                    ImageChops.difference(
+                        result.crop((x, y, x + width, y + height)), oriented
+                    ).getbbox(),
+                    "Border output must preserve every oriented source pixel.",
+                )
+                self.assertEqual(
+                    result.getpixel((x + vector["corner_in_source"][0], y + vector["corner_in_source"][1])),
+                    (255, 0, 0),
+                    "The colored corner stays at the declared photo offset.",
+                )
+                expected_bounds = (x, y, x + width, y + height)
+                actual_bounds = ImageChops.difference(
+                    result, Image.new("RGB", result.size, "white")
+                ).getbbox()
+                self.assertEqual(actual_bounds, expected_bounds, "Every pixel outside the photo is white.")
+
     def test_border_padding_geometry_matches_reference_rounding(self):
         source = Image.new("RGB", (16, 12), "#667788")
         source.putpixel((0, 0), (255, 0, 0))

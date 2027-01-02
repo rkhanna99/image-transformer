@@ -1,0 +1,128 @@
+{
+  "vectors": [
+    {
+      "name": "zero-default-native",
+      "source_size": [16, 12],
+      "oriented_size": [16, 12],
+      "border_percent": 0,
+      "ratio": "Default",
+      "resolved_ratio": [16, 12],
+      "output_size": [16, 12],
+      "photo_bounds": [0, 0, 16, 12],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "one-percent-default",
+      "source_size": [200, 200],
+      "oriented_size": [200, 200],
+      "border_percent": 1,
+      "ratio": "1:1",
+      "resolved_ratio": [1, 1],
+      "output_size": [202, 202],
+      "photo_bounds": [1, 1, 200, 200],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "twenty-five-percent-square",
+      "source_size": [200, 200],
+      "oriented_size": [200, 200],
+      "border_percent": 25,
+      "ratio": "1:1",
+      "resolved_ratio": [1, 1],
+      "output_size": [250, 250],
+      "photo_bounds": [25, 25, 200, 200],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "twenty-nine-percent-square",
+      "source_size": [200, 200],
+      "oriented_size": [200, 200],
+      "border_percent": 29,
+      "ratio": "1:1",
+      "resolved_ratio": [1, 1],
+      "output_size": [258, 258],
+      "photo_bounds": [29, 29, 200, 200],
+      "corner_in_source": [0, 0],
+      "batch_export": true
+    },
+    {
+      "name": "fifty-percent-four-five-odd-source",
+      "source_size": [17, 13],
+      "oriented_size": [17, 13],
+      "border_percent": 50,
+      "ratio": "4:5",
+      "resolved_ratio": [4, 5],
+      "output_size": [23, 29],
+      "photo_bounds": [3, 8, 17, 13],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "fifty-percent-custom-wide-odd-remainder",
+      "source_size": [17, 13],
+      "oriented_size": [17, 13],
+      "border_percent": 50,
+      "ratio": "2:1",
+      "resolved_ratio": [2, 1],
+      "output_size": [38, 19],
+      "photo_bounds": [10, 3, 17, 13],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "fifty-percent-custom-tall-reversal",
+      "source_size": [17, 13],
+      "oriented_size": [17, 13],
+      "border_percent": 50,
+      "ratio": "1:2",
+      "resolved_ratio": [1, 2],
+      "output_size": [23, 46],
+      "photo_bounds": [3, 16, 17, 13],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "half-even-down-to-even-height",
+      "source_size": [25, 11],
+      "oriented_size": [25, 11],
+      "border_percent": 0,
+      "ratio": "2:1",
+      "resolved_ratio": [2, 1],
+      "output_size": [25, 12],
+      "photo_bounds": [0, 0, 25, 11],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "half-even-up-to-even-height",
+      "source_size": [16, 12],
+      "oriented_size": [16, 12],
+      "border_percent": 50,
+      "ratio": "4:5",
+      "resolved_ratio": [4, 5],
+      "output_size": [22, 28],
+      "photo_bounds": [3, 8, 16, 12],
+      "corner_in_source": [0, 0]
+    },
+    {
+      "name": "rotated-default-native",
+      "source_size": [13, 17],
+      "oriented_size": [17, 13],
+      "exif_orientation": 6,
+      "border_percent": 25,
+      "ratio": "Default",
+      "resolved_ratio": [17, 13],
+      "output_size": [20, 15],
+      "photo_bounds": [1, 1, 17, 13],
+      "corner_in_source": [16, 0]
+    },
+    {
+      "name": "twenty-nine-percent-square-small-batch-member",
+      "source_size": [16, 12],
+      "oriented_size": [16, 12],
+      "border_percent": 29,
+      "ratio": "1:1",
+      "resolved_ratio": [1, 1],
+      "output_size": [18, 18],
+      "photo_bounds": [1, 3, 16, 12],
+      "corner_in_source": [0, 0],
+      "batch_export": true
+    }
+  ]
+}

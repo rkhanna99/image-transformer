@@ -45,7 +45,7 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
             os.getenv("TOOLKIT_JOB_STORE", str(project_root / "data" / "jobs")),
         )
     ).resolve()
-    preview_source_directory = Path(
+    configured_preview_root = Path(
         overrides.get(
             "TOOLKIT_PREVIEW_ROOT",
             os.getenv(
@@ -53,7 +53,12 @@ def create_app(config: dict | None = None, *, serves_requests: bool | None = Non
                 str(Path(os.getenv("TMPDIR", "/tmp")) / "image-transformer-preview-sources"),
             ),
         )
-    ).resolve()
+    ).expanduser()
+    if not configured_preview_root.is_absolute():
+        configured_preview_root = Path.cwd() / configured_preview_root
+    preview_source_directory = (
+        configured_preview_root.parent.resolve(strict=False) / configured_preview_root.name
+    )
 
     app = Flask(
         "image_transformer",

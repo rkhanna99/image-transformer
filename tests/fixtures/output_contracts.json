@@ -44,9 +44,10 @@
     "quiet_zone_px": 64,
     "first_finder_module_center": [72, 72]
   },
-  "known_be_02_29_percent_square_discrepancy": {
+  "border_29_percent_square": {
     "source_size": [200, 200],
     "border_percent": 29,
-    "current_output_size": [256, 256]
+    "output_size": [258, 258],
+    "photo_bounds": [29, 29, 200, 200]
   }
 }

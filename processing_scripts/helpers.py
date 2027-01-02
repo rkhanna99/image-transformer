@@ -817,6 +817,17 @@ def cleanup_directory(directory: str):
 
 # ----------------------------------------------- Basic Border Helper Functions ----------------------------------------------------------
 
+def _round_ratio_half_even(numerator: int, denominator: int) -> int:
+    """Round a non-negative rational to the nearest integer, ties to even."""
+    quotient, remainder = divmod(numerator, denominator)
+    doubled_remainder = remainder * 2
+    if doubled_remainder > denominator or (
+        doubled_remainder == denominator and quotient % 2 == 1
+    ):
+        return quotient + 1
+    return quotient
+
+
 # Helper function to create a simple white border around an image given an image, desired aspect ratio, and border size
 def create_simple_border(image: Image, target_aspect_ratio: tuple[int, int], border_percentage: int) -> Image:
     """
@@ -837,24 +848,23 @@ def create_simple_border(image: Image, target_aspect_ratio: tuple[int, int], bor
 
     img_width, img_height = image.size
     checked_size(img_width, img_height)
-    target_aspect_ratio_value = target_aspect_ratio[0] / target_aspect_ratio[1]
+    ratio_width, ratio_height = target_aspect_ratio
 
     # Plan both expansions and the final canvas before allocating either one.
-    uniform_border_size = int(min(img_width, img_height) * (border_percentage / 100)) // 2
+    uniform_border_size = min(img_width, img_height) * border_percentage // 200
     first_width = img_width + 2 * uniform_border_size
     first_height = img_height + 2 * uniform_border_size
     checked_size(first_width, first_height)
 
-    # Adjust aspect ratio by padding evenly, preserving Python's current round.
-    current_aspect_ratio = first_width / first_height
-    if current_aspect_ratio > target_aspect_ratio_value:
+    # Compare ratios as integers and use exact half-even rounding for the new side.
+    if first_width * ratio_height > first_height * ratio_width:
         # Too wide → pad top/bottom equally
-        new_height = round(first_width / target_aspect_ratio_value)
+        new_height = _round_ratio_half_even(first_width * ratio_height, ratio_width)
         padding_needed = new_height - first_height
         padding = (0, padding_needed // 2, 0, padding_needed - (padding_needed // 2))
-    elif current_aspect_ratio < target_aspect_ratio_value:
+    elif first_width * ratio_height < first_height * ratio_width:
         # Too tall → pad left/right equally
-        new_width = round(first_height * target_aspect_ratio_value)
+        new_width = _round_ratio_half_even(first_height * ratio_width, ratio_height)
         padding_needed = new_width - first_width
         padding = (padding_needed // 2, 0, padding_needed - (padding_needed // 2), 0)
     else:

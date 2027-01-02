@@ -222,6 +222,7 @@ class PublicJobDataTests(unittest.TestCase):
         job = self.runtime.job_store.create_job("metadata", "metadata", 1)
         job_folder = self.runtime.upload_root / job["id"]
         job_folder.mkdir(parents=True)
+        (job_folder / "processed.png").write_bytes(self._png_bytes())
         record = self.runtime.job_store.load_job(job["id"])
         record.update({
             "status": "succeeded",
@@ -274,6 +275,8 @@ class PublicJobDataTests(unittest.TestCase):
             },
             "photo_title": "Published title",
         }])
+        self.assertEqual(public["preview_urls"], public["image_urls"])
+        self.assertEqual(public["outputs"][0]["preview_filename"], "preview.png")
         self.assertEqual(public["palette"], [{"hex": "#123456", "frequency": 1.0}])
         public_json = json.dumps(public)
         self.assertNotIn(PRIVATE_VALUE, public_json)

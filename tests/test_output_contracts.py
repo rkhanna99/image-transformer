@@ -235,9 +235,10 @@ class OutputContractTests(unittest.TestCase):
         self.assertEqual(direct_image.convert("RGB").getpixel((0, 0)), (255, 255, 255))
         self.assertIsNone(ImageChops.difference(direct_image, staged_image).getbbox())
 
-    def test_29_percent_square_records_the_known_be_02_border_discrepancy(self):
-        fixture = CONTRACTS["known_be_02_29_percent_square_discrepancy"]
+    def test_29_percent_square_border_matches_preview_geometry(self):
+        fixture = CONTRACTS["border_29_percent_square"]
         image = Image.new("RGB", tuple(fixture["source_size"]), (90, 120, 150))
+        image.putpixel((0, 0), (255, 0, 0))
         stream = io.BytesIO()
         image.save(stream, format="PNG")
         job = self.post_border(
@@ -246,7 +247,16 @@ class OutputContractTests(unittest.TestCase):
             ratio="1:1",
         )
         decoded, _ = self.decoded_artifact(job)
-        self.assertEqual(list(decoded.size), fixture["current_output_size"])
+        self.assertEqual(list(decoded.size), fixture["output_size"])
+        x, y, width, height = fixture["photo_bounds"]
+        self.assertEqual(decoded.convert("RGB").getpixel((x, y)), (255, 0, 0))
+        self.assertIsNone(
+            ImageChops.difference(
+                decoded.convert("RGB").crop((x, y, x + width, y + height)), image
+            ).getbbox(),
+            "The corrected export keeps every source pixel at the browser's photo bounds.",
+        )
+        self.assertEqual(decoded.convert("RGB").getpixel((0, 0)), (255, 255, 255))
 
     def test_direct_and_staged_card_exports_protect_the_gps_only_line(self):
         fixture = CONTRACTS["orientation_6_rgb"]

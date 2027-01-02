@@ -101,20 +101,35 @@ def _public_palette(value: object) -> list[dict]:
     return result
 
 
-def build_job_file_urls(job_id: str, outputs: list[dict]) -> tuple[list[str], list[str], list[str]]:
+def build_job_file_urls(
+    job_id: str,
+    outputs: list[dict],
+    *,
+    job: dict | None = None,
+    job_results=None,
+) -> tuple[list[str], list[str], list[str]]:
     preview_urls = []
     image_urls = []
     filenames = []
-    for output in outputs:
+    source_outputs = job.get("outputs", []) if job is not None else []
+    for index, output in enumerate(outputs):
         filename = output["output_filename"]
         preview_filename = output.get("preview_filename", filename)
+        if (
+            job_results is not None
+            and job is not None
+            and job.get("status") == "succeeded"
+            and isinstance(source_outputs, list)
+            and index < len(source_outputs)
+        ):
+            preview_filename, _preview_path = job_results.resolve_preview(job, source_outputs[index])
         preview_urls.append(url_for("pages.job_asset", job_id=job_id, filename=preview_filename))
         image_urls.append(url_for("pages.job_asset", job_id=job_id, filename=filename))
         filenames.append(filename)
     return preview_urls, image_urls, filenames
 
 
-def serialize_job(job: dict) -> dict:
+def serialize_job(job: dict, job_results=None) -> dict:
     payload = {field: job[field] for field in _PUBLIC_JOB_FIELDS if field in job}
     if "error" in job:
         payload["error"] = job_error_message(job["error"])
@@ -126,7 +141,12 @@ def serialize_job(job: dict) -> dict:
     ]
     if "outputs" in job:
         payload["outputs"] = outputs
-    preview_urls, image_urls, filenames = build_job_file_urls(job["id"], outputs)
+    preview_urls, image_urls, filenames = build_job_file_urls(
+        job["id"],
+        outputs,
+        job=job,
+        job_results=job_results,
+    )
     payload["preview_urls"] = preview_urls
     payload["image_urls"] = image_urls
     payload["download_filenames"] = filenames
