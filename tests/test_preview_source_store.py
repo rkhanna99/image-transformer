@@ -4,17 +4,25 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import random
+import stat
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+from fastapi.testclient import TestClient
 from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
+
+from backend.config import LifecycleMode, runtime_settings_from_environment
+from backend.main import create_app as create_asgi_app
 
 _test_storage = tempfile.TemporaryDirectory(prefix="image-toolkit-preview-source-tests-")
 from application import create_app
 from services import job_artifacts
+from services import transient_inputs as transient_inputs_module
 from services.preview_source_store import (
     PreviewSourceCapacity,
     PreviewSourceInvalid,
@@ -22,6 +30,8 @@ from services.preview_source_store import (
     PreviewSourceTooLarge,
     PreviewSourceStore,
 )
+from runtime import RuntimeSettings, create_runtime
+from services.transient_inputs import TransientInputOwner, TransientInputOwnershipError
 from processing_scripts.color_palette import extract_dominant_palette
 from processing_scripts.image_transformer import process_prepared_image
 from processing_scripts.metadata_renderers import MetadataRenderOptions
@@ -88,6 +98,17 @@ def png_bytes(color):
     return output.getvalue()
 
 
+def runtime_settings_for(root):
+    root = Path(root)
+    project = root / "project"
+    return RuntimeSettings(
+        project_root=project,
+        upload_root=root / "artifacts" / "jobs",
+        job_store_root=root / "records",
+        preview_source_root=project / "static" / "private-preview-scratch",
+    )
+
+
 class PreviewSourceStoreTests(unittest.TestCase):
     def setUp(self):
         self.temporary_root = tempfile.TemporaryDirectory(prefix="image-toolkit-preview-store-")
@@ -104,6 +125,7 @@ class PreviewSourceStoreTests(unittest.TestCase):
         )
 
     def tearDown(self):
+        self.store.close()
         self.temporary_root.cleanup()
 
     def register(self, workspace="workspace-a", payload=None):
@@ -129,11 +151,18 @@ class PreviewSourceStoreTests(unittest.TestCase):
         self.assertFalse(source.directory.exists())
         self.assertEqual(self.store.sweep_expired(), 0)
 
+    def test_registration_and_repeated_touches_do_not_write_a_manifest(self):
+        source = self.register()
+        for _ in range(3):
+            with self.store.lease(source.source_id, "workspace-a"):
+                pass
+
+        self.assertEqual({path.name for path in source.directory.iterdir()}, {"original"})
+        self.assertFalse(any(path.name.startswith("manifest") for path in self.store.root.rglob("*")))
+
     def test_background_sweeper_reclaims_idle_sources_without_traffic(self):
         source = self.register()
         self.store.start_expiry_sweeper(interval_seconds=0.01)
-        self.addCleanup(self.store._sweeper_stop.set)
-        self.addCleanup(lambda: self.store._sweeper_thread.join(timeout=1))
         self.now[0] += 61
 
         deadline = time.monotonic() + 1
@@ -163,6 +192,45 @@ class PreviewSourceStoreTests(unittest.TestCase):
             "The display derivative is part of the source's committed storage cost.",
         )
 
+    def test_failed_display_temp_remains_charged_and_is_removed_on_retry(self):
+        source = self.register()
+        partial = b"partial display bytes"
+        original_unlink = Path.unlink
+
+        def fail_display_temp(path, *args, **kwargs):
+            if path.name == "display.png.tmp":
+                raise PermissionError("simulated display cleanup failure")
+            return original_unlink(path, *args, **kwargs)
+
+        def interrupted_save(_image, file_object, **_kwargs):
+            file_object.write(partial)
+            raise OSError("simulated display write failure")
+
+        with patch.object(Path, "unlink", new=fail_display_temp):
+            with patch.object(Image.Image, "save", new=interrupted_save):
+                with self.assertRaisesRegex(OSError, "simulated display write failure"):
+                    self.store.create_display_image(source)
+
+        self.assertEqual(source.pending_display_bytes, len(partial))
+        self.assertEqual(self.store._reserved_bytes, 0)
+        self.assertEqual(
+            self.store._source_disk_bytes(source),
+            source.byte_size + len(partial),
+        )
+        temporary_path = source.directory / "display.png.tmp"
+        self.assertEqual(temporary_path.read_bytes(), partial)
+
+        self.store.max_total_bytes = source.byte_size + len(partial)
+        with self.store.lease(source.source_id, "workspace-a"):
+            with self.assertRaises(PreviewSourceCapacity):
+                self.register()
+
+        self.store.max_total_bytes = source.byte_size + 10_000
+        display = self.store.create_display_image(source)
+        self.assertTrue(display.is_file())
+        self.assertFalse(temporary_path.exists())
+        self.assertEqual(source.pending_display_bytes, 0)
+
     def test_display_derivative_does_not_consume_a_source_slot(self):
         self.store.max_sources = 1
         source = self.register()
@@ -184,6 +252,7 @@ class PreviewSourceStoreTests(unittest.TestCase):
         source = self.register()
         with self.store.lease(source.source_id, "workspace-a"):
             self.assertTrue(self.store.release(source.source_id, "workspace-a"))
+            self.assertFalse(self.store.release(source.source_id, "workspace-a"))
             self.assertTrue(source.original_path.is_file())
             with self.assertRaises(PreviewSourceNotFound):
                 with self.store.lease(source.source_id, "workspace-a"):
@@ -193,32 +262,64 @@ class PreviewSourceStoreTests(unittest.TestCase):
     def test_expired_sources_are_deleted_and_not_recoverable(self):
         source = self.register()
         self.now[0] += 61
+        self.assertFalse(self.store.release(source.source_id, "workspace-a"))
         with self.assertRaises(PreviewSourceNotFound):
             with self.store.lease(source.source_id, "workspace-a"):
                 pass
         self.assertFalse(source.directory.exists())
 
-    def test_unexpired_source_recovers_after_store_restart(self):
+    def test_expired_active_source_is_retired_without_refresh_on_last_close(self):
         source = self.register()
-        restarted_store = PreviewSourceStore(
-            self.temporary_root.name,
-            idle_ttl_seconds=60,
-            max_source_bytes=1024 * 1024,
-            max_source_pixels=10_000,
-            max_total_bytes=1024 * 1024,
-            max_sources=2,
-            display_max_edge=16,
-            clock=lambda: self.now[0],
-        )
-        with restarted_store.lease(source.source_id, "workspace-a") as recovered:
-            self.assertEqual(recovered.original_path.read_bytes(), source.original_path.read_bytes())
+        expires_at = source.expires_at
 
-    def test_expired_and_interrupted_upload_directories_are_cleaned_after_restart(self):
+        with self.store.lease(source.source_id, "workspace-a"):
+            self.now[0] = expires_at + 1
+            self.assertEqual(self.store.sweep_expired(), 0)
+            self.assertTrue(source.release_requested)
+            self.assertTrue(source.original_path.is_file())
+            with self.assertRaises(PreviewSourceNotFound):
+                with self.store.lease(source.source_id, "workspace-a"):
+                    pass
+
+        self.assertEqual(source.expires_at, expires_at)
+        self.assertFalse(source.directory.exists())
+
+    def test_display_finishing_after_expiry_does_not_extend_the_source(self):
         source = self.register()
-        self.now[0] += 61
-        interrupted_upload = Path(self.temporary_root.name) / "interrupted"
-        interrupted_upload.mkdir()
-        (interrupted_upload / "original").write_bytes(b"partial")
+        expires_at = source.expires_at
+        save_started = threading.Event()
+        finish_save = threading.Event()
+        original_save = Image.Image.save
+
+        def delayed_save(image, *args, **kwargs):
+            save_started.set()
+            if not finish_save.wait(timeout=2):
+                raise TimeoutError("Display test timed out.")
+            return original_save(image, *args, **kwargs)
+
+        def create_display():
+            with self.store.lease(source.source_id, "workspace-a"):
+                return self.store.create_display_image(source)
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with patch.object(Image.Image, "save", new=delayed_save):
+                future = workers.submit(create_display)
+                try:
+                    self.assertTrue(save_started.wait(timeout=2))
+                    self.now[0] = expires_at + 1
+                    self.assertEqual(self.store.sweep_expired(), 0)
+                    self.assertTrue(source.release_requested)
+                finally:
+                    finish_save.set()
+                display_path = future.result(timeout=2)
+
+        self.assertEqual(source.expires_at, expires_at)
+        self.assertFalse(display_path.exists())
+        self.assertFalse(source.directory.exists())
+
+    def test_old_source_id_is_rejected_after_store_restart_and_fresh_source_registers(self):
+        source = self.register()
+        self.store.close()
         restarted_store = PreviewSourceStore(
             self.temporary_root.name,
             idle_ttl_seconds=60,
@@ -229,9 +330,17 @@ class PreviewSourceStoreTests(unittest.TestCase):
             display_max_edge=16,
             clock=lambda: self.now[0],
         )
-        self.assertFalse(source.directory.exists())
-        self.assertFalse(interrupted_upload.exists())
-        self.assertEqual(restarted_store.metrics["uploads"], 0)
+        self.addCleanup(restarted_store.close)
+        with self.assertRaises(PreviewSourceNotFound):
+            with restarted_store.lease(source.source_id, "workspace-a"):
+                pass
+
+        fresh = restarted_store.register(
+            io.BytesIO(oriented_jpeg_bytes()), "fresh image.jpg", "workspace-a"
+        )
+        self.assertNotEqual(fresh.source_id, source.source_id)
+        with restarted_store.lease(fresh.source_id, "workspace-a") as staged:
+            self.assertTrue(staged.original_path.is_file())
 
     def test_capacity_preserves_active_source_leases(self):
         first = self.register()
@@ -242,12 +351,85 @@ class PreviewSourceStoreTests(unittest.TestCase):
             self.assertTrue(first.original_path.is_file())
             self.assertTrue(second.original_path.is_file())
 
+    def test_failed_removal_stays_accounted_and_retries_on_sweep(self):
+        source = self.register()
+        callbacks = []
+        self.store.add_cleanup_callback(callbacks.append)
+
+        with patch("services.transient_inputs.shutil.rmtree", side_effect=PermissionError("busy")):
+            self.assertTrue(self.store.release(source.source_id, "workspace-a"))
+            self.assertIn(source.source_id, self.store._sources)
+            self.assertTrue(source.directory.exists())
+            self.assertGreaterEqual(self.store._source_disk_bytes(source), source.byte_size)
+            self.assertEqual(callbacks, [])
+            with self.assertRaises(PreviewSourceNotFound):
+                with self.store.lease(source.source_id, "workspace-a"):
+                    pass
+
+        self.assertEqual(self.store.sweep_expired(), 1)
+        self.assertFalse(source.directory.exists())
+        self.assertNotIn(source.source_id, self.store._sources)
+        self.assertEqual(callbacks, [source.source_id])
+
+    def test_multiple_readers_hold_source_until_last_reader_closes(self):
+        source = self.register()
+        first_entered = threading.Event()
+        second_entered = threading.Event()
+        release_readers = threading.Event()
+
+        def hold_reader(entered):
+            with self.store.lease(source.source_id, "workspace-a"):
+                entered.set()
+                self.assertTrue(release_readers.wait(timeout=2))
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            first = workers.submit(hold_reader, first_entered)
+            second = workers.submit(hold_reader, second_entered)
+            self.assertTrue(first_entered.wait(timeout=2))
+            self.assertTrue(second_entered.wait(timeout=2))
+            self.assertTrue(self.store.release(source.source_id, "workspace-a"))
+            release_readers.set()
+            first.result(timeout=2)
+            second.result(timeout=2)
+
+        self.assertFalse(source.directory.exists())
+
     def test_invalid_and_oversized_inputs_leave_no_source_directory(self):
         with self.assertRaises(PreviewSourceInvalid):
             self.register(payload=b"not an image")
         with self.assertRaises(PreviewSourceTooLarge):
             self.store.register(io.BytesIO(b"x" * (1024 * 1024 + 1)), "large.bin", "workspace-a")
-        self.assertEqual(list(Path(self.temporary_root.name).iterdir()), [])
+        self.assertEqual(self.store._sources, {})
+        self.assertEqual(self.store._orphaned_allocations, set())
+
+    def test_initial_and_midstream_read_failures_leave_no_published_source(self):
+        class InitialFailure:
+            def read(self, _size=-1):
+                raise OSError("synthetic initial read failure")
+
+        class MidstreamFailure:
+            def __init__(self):
+                self.reads = 0
+
+            def read(self, _size=-1):
+                self.reads += 1
+                if self.reads == 1:
+                    return b"partial synthetic input"
+                raise OSError("synthetic midstream read failure")
+
+        with self.assertRaisesRegex(OSError, "initial read"):
+            self.store.register(InitialFailure(), "synthetic.bin", "workspace-a")
+        with self.assertRaisesRegex(OSError, "midstream read"):
+            self.store.register(MidstreamFailure(), "synthetic.bin", "workspace-a")
+
+        self.assertEqual(self.store._sources, {})
+        self.assertEqual(self.store._orphaned_allocations, set())
+        self.assertEqual(self.store._reserved_bytes, 0)
+
+    def test_uncertain_directory_scan_is_charged_at_the_full_storage_limit(self):
+        source = self.register()
+        with patch("services.preview_source_store.safe_directory_size", return_value=None):
+            self.assertEqual(self.store._source_disk_bytes(source), self.store.max_total_bytes)
 
     def test_metadata_and_palette_analysis_are_reused_until_source_release(self):
         source = self.register(payload=colorful_png_bytes())
@@ -317,6 +499,249 @@ class PreviewSourceStoreTests(unittest.TestCase):
         self.assertEqual(fit.call_count, 1)
         self.assertTrue(all(palette is palettes[0] for palette in palettes))
         self.assertEqual(analysis.metrics["palette_fits"], 1)
+
+
+class TransientInputOwnerTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_root = tempfile.TemporaryDirectory(prefix="image-toolkit-transient-owner-")
+
+    def tearDown(self):
+        self.temporary_root.cleanup()
+
+    def test_owner_uses_private_random_runs_and_a_single_process_guard(self):
+        root = Path(self.temporary_root.name) / "preview-root"
+        root.mkdir(mode=0o755)
+        root.chmod(0o755)
+        owner = TransientInputOwner(root)
+        try:
+            run_root = owner.run_root
+            allocation = owner.allocate()
+            self.assertRegex(run_root.name, r"^image-transformer-run-[0-9a-f]{32}$")
+            self.assertRegex(allocation.name, r"^input-[0-9a-f]{32}$")
+            self.assertEqual(stat.S_IMODE(run_root.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(allocation.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
+            with self.assertRaises(TransientInputOwnershipError):
+                TransientInputOwner(root)
+            self.assertTrue(owner.release(allocation))
+            self.assertTrue(owner.release(allocation))
+        finally:
+            owner.close()
+
+        restarted = TransientInputOwner(root)
+        restarted.close()
+
+    def test_crash_reclaims_only_exact_owned_runs_and_never_follows_symlinks(self):
+        root = Path(self.temporary_root.name) / "project" / "static" / "private-preview-scratch"
+        root.mkdir(parents=True, mode=0o700)
+        root.chmod(0o755)
+        script = (
+            "import io, os, sys\n"
+            "from PIL import Image\n"
+            "from services.preview_source_store import PreviewSourceStore\n"
+            "from services.transient_inputs import TransientInputOwner\n"
+            "owner = TransientInputOwner(sys.argv[1])\n"
+            "store = PreviewSourceStore(sys.argv[1], owner=owner)\n"
+            "image = Image.new('RGB', (12, 9), (25, 100, 175))\n"
+            "payload = io.BytesIO()\n"
+            "image.save(payload, format='PNG')\n"
+            "source = store.register(io.BytesIO(payload.getvalue()), 'synthetic.png', 'workspace-a')\n"
+            "print(source.source_id, flush=True)\n"
+            "os._exit(0)\n"
+        )
+        crashed_process = subprocess.run(
+            [sys.executable, "-c", script, str(root)],
+            cwd=Path(__file__).resolve().parents[1],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        old_source_id = crashed_process.stdout.strip()
+        self.assertRegex(old_source_id, r"^[0-9a-f]{32}$")
+        stale_runs = [
+            path for path in root.iterdir()
+            if path.name.startswith("image-transformer-run-") and path.is_dir()
+        ]
+        self.assertEqual(len(stale_runs), 1)
+        stale_run = stale_runs[0]
+
+        unknown_run = root / "image-transformer-run-not-a-generated-name"
+        unknown_run.mkdir(mode=0o700)
+        (unknown_run / ".image-transformer-owned").write_bytes(b"image-transformer transient input owner v1\n")
+        unknown_sentinel = root / ("image-transformer-run-" + "a" * 32)
+        unknown_sentinel.mkdir(mode=0o700)
+        (unknown_sentinel / ".image-transformer-owned").write_bytes(b"different owner\n")
+        external = Path(self.temporary_root.name) / "external-target"
+        external.mkdir()
+        external_marker = external / "keep.txt"
+        external_marker.write_text("preserve", encoding="utf-8")
+        link = root / ("image-transformer-run-" + "b" * 32)
+        link.symlink_to(external, target_is_directory=True)
+
+        original_rmtree = transient_inputs_module.shutil.rmtree
+
+        def fail_stale_allocation_once(path, *args, **kwargs):
+            if Path(path).name.startswith("input-"):
+                raise PermissionError("simulated stale input removal failure")
+            return original_rmtree(path, *args, **kwargs)
+
+        with patch.object(transient_inputs_module.shutil, "rmtree", side_effect=fail_stale_allocation_once):
+            with self.assertRaises(TransientInputOwnershipError):
+                TransientInputOwner(root)
+        self.assertTrue((stale_run / ".image-transformer-owned").is_file())
+        self.assertTrue(stale_run.exists())
+
+        owner = TransientInputOwner(root)
+        restarted_store = PreviewSourceStore(root, owner=owner)
+        try:
+            self.assertFalse(stale_run.exists())
+            with self.assertRaises(PreviewSourceNotFound):
+                with restarted_store.lease(old_source_id, "workspace-a"):
+                    pass
+            fresh = restarted_store.register(
+                io.BytesIO(oriented_jpeg_bytes()), "fresh.jpg", "workspace-a"
+            )
+            self.assertNotEqual(fresh.source_id, old_source_id)
+            self.assertTrue(unknown_run.is_dir())
+            self.assertTrue(unknown_sentinel.is_dir())
+            self.assertTrue(link.is_symlink())
+            self.assertEqual(external_marker.read_text(encoding="utf-8"), "preserve")
+            self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o755)
+        finally:
+            restarted_store.close()
+
+    def test_serving_owner_validates_disjoint_roots_before_job_recovery(self):
+        root = Path(self.temporary_root.name)
+        settings = runtime_settings_for(root)
+        settings = RuntimeSettings(
+            project_root=settings.project_root,
+            upload_root=settings.upload_root,
+            job_store_root=settings.job_store_root,
+            preview_source_root=settings.job_store_root / "preview",
+        )
+        with self.assertRaises(TransientInputOwnershipError):
+            create_runtime(settings, serves_requests=True)
+        self.assertFalse(settings.job_store_root.exists())
+        self.assertFalse(settings.upload_root.exists())
+
+    def test_flask_and_asgi_factories_reject_a_linked_preview_root_without_touching_target(self):
+        root = Path(self.temporary_root.name)
+        target = root / "private-target"
+        target.mkdir(mode=0o700)
+        target_marker = target / "keep.txt"
+        target_marker.write_text("synthetic marker", encoding="utf-8")
+        linked_root = root / "preview-link"
+        linked_root.symlink_to(target, target_is_directory=True)
+
+        flask_config = {
+            "TESTING": True,
+            "PROJECT_ROOT": str(root / "flask-project"),
+            "TOOLKIT_JOB_STORE": str(root / "flask-records"),
+            "TOOLKIT_UPLOAD_ROOT": str(root / "flask-artifacts" / "jobs"),
+            "TOOLKIT_PREVIEW_ROOT": str(linked_root),
+        }
+        with self.assertRaises(TransientInputOwnershipError):
+            create_app(flask_config, serves_requests=True)
+        self.assertEqual(target_marker.read_text(encoding="utf-8"), "synthetic marker")
+        self.assertEqual({path.name for path in target.iterdir()}, {"keep.txt"})
+
+        asgi_settings = runtime_settings_from_environment({
+            "PROJECT_ROOT": str(root / "asgi-project"),
+            "TOOLKIT_JOB_STORE": str(root / "asgi-records"),
+            "TOOLKIT_UPLOAD_ROOT": str(root / "asgi-artifacts" / "jobs"),
+            "TOOLKIT_PREVIEW_ROOT": str(linked_root),
+        })
+        self.assertEqual(asgi_settings.preview_source_root, linked_root)
+        asgi_app = create_asgi_app(settings=asgi_settings, mode=LifecycleMode.TEST)
+        with self.assertRaises(TransientInputOwnershipError):
+            with TestClient(asgi_app):
+                pass
+        self.assertEqual(target_marker.read_text(encoding="utf-8"), "synthetic marker")
+        self.assertEqual({path.name for path in target.iterdir()}, {"keep.txt"})
+
+    def test_nonserving_runtime_does_not_claim_or_sweep_the_serving_root(self):
+        settings = runtime_settings_for(Path(self.temporary_root.name))
+        test_runtime = create_runtime(settings, serves_requests=False)
+        serving_runtime = None
+        try:
+            self.assertIsNone(test_runtime.preview_source_store._owner)
+            self.assertIsNone(test_runtime.preview_source_store._sweeper_thread)
+            serving_runtime = create_runtime(settings, serves_requests=True)
+            self.assertIsNotNone(serving_runtime.preview_source_store._owner)
+            self.assertIsNotNone(serving_runtime.preview_source_store._sweeper_thread)
+        finally:
+            if serving_runtime is not None:
+                serving_runtime.close()
+            test_runtime.close()
+
+    def test_wait_false_defers_source_removal_and_artifact_clear_until_reader_closes(self):
+        settings = runtime_settings_for(Path(self.temporary_root.name))
+        runtime = create_runtime(settings, serves_requests=True)
+        source = runtime.preview_source_store.register(
+            io.BytesIO(oriented_jpeg_bytes()), "synthetic.jpg", "workspace-a"
+        )
+        artifact = runtime.upload_root / "synthetic" / "result.png"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_bytes(b"synthetic generated output")
+
+        with runtime.preview_source_store.lease(source.source_id, "workspace-a"):
+            runtime.close(clear_artifacts=True, wait=False)
+            self.assertTrue(source.original_path.is_file())
+            self.assertTrue(artifact.is_file())
+            with self.assertRaises(TransientInputOwnershipError):
+                create_runtime(settings, serves_requests=True)
+
+        self.assertFalse(source.directory.exists())
+        restarted = create_runtime(settings, serves_requests=True)
+        restarted.close()
+        self.assertTrue(artifact.is_file())
+
+    def test_wait_false_defers_owner_release_until_active_registration_cleans_up(self):
+        settings = runtime_settings_for(Path(self.temporary_root.name))
+        runtime = create_runtime(settings, serves_requests=True)
+        read_started = threading.Event()
+        continue_read = threading.Event()
+        errors = []
+
+        class PausingStream(io.BytesIO):
+            def __init__(self, payload):
+                super().__init__(payload)
+                self.paused = False
+
+            def read(self, size=-1):
+                if not self.paused:
+                    self.paused = True
+                    read_started.set()
+                    if not continue_read.wait(timeout=2):
+                        raise TimeoutError("Registration test timed out.")
+                return super().read(size)
+
+        def register():
+            try:
+                runtime.preview_source_store.register(
+                    PausingStream(oriented_jpeg_bytes()), "synthetic.jpg", "workspace-a"
+                )
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=register)
+        worker.start()
+        self.assertTrue(read_started.wait(timeout=2))
+        started = time.monotonic()
+        runtime.close(wait=False)
+        self.assertLess(time.monotonic() - started, 1)
+        with self.assertRaises(TransientInputOwnershipError):
+            create_runtime(settings, serves_requests=True)
+
+        continue_read.set()
+        worker.join(timeout=2)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], PreviewSourceCapacity)
+        self.assertEqual(runtime.preview_source_store._sources, {})
+        restarted = create_runtime(settings, serves_requests=True)
+        restarted.close()
 
 
 class PreviewSourceApiTests(unittest.TestCase):

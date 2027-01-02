@@ -6,7 +6,6 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 import hashlib
 import hmac
-import json
 import logging
 import os
 from pathlib import Path
@@ -26,6 +25,7 @@ from services.image_intake import (
     effective_pixel_limit,
     inspect_image,
 )
+from services.transient_inputs import TransientInputOwner, safe_directory_size
 
 logger = logging.getLogger("image_transformer.previews.sources")
 
@@ -58,13 +58,19 @@ class _ReservedImageWriter:
             )
             self._store._reserved_bytes += size
             self.reserved_bytes += size
+        start = None
         try:
+            start = self._destination.tell()
             written = self._destination.write(data)
         except Exception:
-            self.release(size)
+            try:
+                written = max(0, self._destination.tell() - start) if start is not None else 0
+            except Exception:
+                written = 0
+            self.release(size - min(size, max(0, written)))
             raise
         if written != size:
-            self.release(size - written)
+            self.release(size - max(0, written))
         return written
 
     def release(self, size: int) -> None:
@@ -119,31 +125,16 @@ class PreviewSource:
     active_leases: int = 0
     release_requested: bool = False
     display_path: Path | None = None
-    last_manifest_write: float = 0.0
+    pending_display_bytes: int = 0
     display_lock: threading.Lock = field(default_factory=threading.Lock)
-
-    def as_manifest(self) -> dict:
-        return {
-            "source_id": self.source_id,
-            "owner_hash": self.owner_hash,
-            "original_filename": self.original_filename,
-            "byte_size": self.byte_size,
-            "sha256": self.sha256,
-            "width": self.width,
-            "height": self.height,
-            "image_format": self.image_format,
-            "created_at": self.created_at,
-            "last_accessed_at": self.last_accessed_at,
-            "expires_at": self.expires_at,
-        }
 
 
 class PreviewSourceStore:
     """A small disk-backed source cache with per-workspace, expiring IDs.
 
-    The in-memory index and admission limits apply to the current application
-    process. The manifest lets one worker recover sources after an application
-    restart. Production currently runs a single Gunicorn worker.
+    Handles and expiry state exist only in memory. A serving runtime supplies
+    a process-owned transient run directory; isolated tests may use a private
+    temporary root directly without acquiring the serving guard.
     """
 
     def __init__(
@@ -157,12 +148,21 @@ class PreviewSourceStore:
         max_sources: int = DEFAULT_MAX_SOURCE_COUNT,
         display_max_edge: int = DEFAULT_DISPLAY_MAX_EDGE,
         clock=time.time,
+        owner: TransientInputOwner | None = None,
     ):
         limits = (idle_ttl_seconds, max_source_bytes, max_source_pixels, max_total_bytes, max_sources, display_max_edge)
         if any(limit <= 0 for limit in limits):
             raise ValueError("Preview source limits must be positive")
-        self.root = Path(root).resolve()
-        self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self._owner = owner
+        if owner is None:
+            self.root = Path(os.path.abspath(Path(root).expanduser()))
+            self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        else:
+            configured_root = Path(os.path.abspath(Path(root).expanduser())).resolve(strict=False)
+            owner_root = owner.configured_root.resolve(strict=False)
+            if configured_root != owner_root:
+                raise ValueError("Preview source root must match its transient input owner.")
+            self.root = owner.run_root
         self.idle_ttl_seconds = idle_ttl_seconds
         self.max_source_bytes = max_source_bytes
         self.max_source_pixels = max_source_pixels
@@ -171,9 +171,14 @@ class PreviewSourceStore:
         self.display_max_edge = display_max_edge
         self._clock = clock
         self._lock = threading.RLock()
+        self._condition = threading.Condition(self._lock)
         self._register_lock = threading.Lock()
         self._sources: dict[str, PreviewSource] = {}
         self._reserved_bytes = 0
+        self._orphaned_allocations: set[Path] = set()
+        self._closed = False
+        self._owner_close_pending = False
+        self._active_registrations = 0
         self._cleanup_callbacks: list[Callable[[str], None]] = []
         self._metrics = {
             "uploads": 0,
@@ -181,7 +186,6 @@ class PreviewSourceStore:
             "display_decodes": 0,
             "display_derivatives": 0,
         }
-        self._load_unexpired_sources()
         self._sweeper_stop: threading.Event | None = None
         self._sweeper_thread: threading.Thread | None = None
 
@@ -213,6 +217,35 @@ class PreviewSourceStore:
         self._sweeper_stop = None
         self._sweeper_thread = None
 
+    def close(self, *, wait: bool = True) -> None:
+        """Retire staged inputs and release the serving root after readers."""
+        self.stop_expiry_sweeper()
+        with self._condition:
+            self._closed = True
+            for source in list(self._sources.values()):
+                source.release_requested = True
+                if source.active_leases == 0:
+                    self._delete_source(source)
+
+            if wait:
+                while self._active_registrations or any(
+                    source.active_leases for source in self._sources.values()
+                ):
+                    self._condition.wait()
+                for source in list(self._sources.values()):
+                    self._delete_source(source)
+                self._retry_orphaned_allocations()
+
+            if self._owner is not None:
+                has_active_work = self._active_registrations or any(
+                    source.active_leases for source in self._sources.values()
+                )
+                if has_active_work:
+                    self._owner_close_pending = True
+                else:
+                    self._owner.close()
+                    self._owner_close_pending = False
+
     def sweep_expired(self) -> int:
         with self._lock:
             before = len(self._sources)
@@ -237,14 +270,20 @@ class PreviewSourceStore:
         if not self._register_lock.acquire(blocking=False):
             raise PreviewSourceCapacity("Another image is being prepared. Try again shortly.")
         source_id = uuid4().hex
-        directory = self.root / source_id
+        directory: Path | None = None
         digest = hashlib.sha256()
         byte_size = 0
         reserved_size = 0
+        committed = False
+        registration_started = False
         try:
-            with self._lock:
+            with self._condition:
+                if self._closed:
+                    raise PreviewSourceCapacity("Preview storage is closed.")
+                self._active_registrations += 1
+                registration_started = True
+                directory = self._allocate_directory()
                 self._expire_idle_sources()
-            directory.mkdir(mode=0o700)
             original_path = directory / "original"
             with original_path.open("xb") as destination:
                 while True:
@@ -305,11 +344,13 @@ class PreviewSourceStore:
                 last_accessed_at=now,
                 expires_at=now + self.idle_ttl_seconds,
             )
-            with self._lock:
+            with self._condition:
+                if self._closed:
+                    raise PreviewSourceCapacity("Preview storage is closed.")
                 self._reserved_bytes -= reserved_size
                 reserved_size = 0
-                self._write_manifest(source)
                 self._sources[source_id] = source
+                committed = True
                 self._metrics["uploads"] += 1
                 self._metrics["uploaded_bytes"] += byte_size
             logger.info(
@@ -318,12 +359,20 @@ class PreviewSourceStore:
             )
             return source
         except Exception:
-            shutil.rmtree(directory, ignore_errors=True)
+            if directory is not None and not committed:
+                if not self._release_directory(directory):
+                    with self._lock:
+                        self._orphaned_allocations.add(directory)
             raise
         finally:
             if reserved_size:
-                with self._lock:
+                with self._condition:
                     self._reserved_bytes -= reserved_size
+            if registration_started:
+                with self._condition:
+                    self._active_registrations -= 1
+                    self._condition.notify_all()
+                    self._close_owner_when_idle()
             self._register_lock.release()
 
     @contextmanager
@@ -335,12 +384,15 @@ class PreviewSourceStore:
         with self._lock:
             source = self._sources.get(source_id)
             if (
-                source is None
+                self._closed
+                or source is None
                 or source.release_requested
-                or source.expires_at <= now
                 or not hmac.compare_digest(source.owner_hash, self.workspace_hash(workspace_id))
             ):
-                if source is not None and source.expires_at <= now and source.active_leases == 0:
+                raise PreviewSourceNotFound("Preview source expired. Reopen the image to prepare it again.")
+            if source.expires_at <= now:
+                source.release_requested = True
+                if source.active_leases == 0:
                     self._delete_source(source)
                 raise PreviewSourceNotFound("Preview source expired. Reopen the image to prepare it again.")
             source.active_leases += 1
@@ -348,18 +400,32 @@ class PreviewSourceStore:
         try:
             yield source
         finally:
-            with self._lock:
+            with self._condition:
                 source.active_leases -= 1
+                expired = source.expires_at <= self._clock()
+                if expired:
+                    source.release_requested = True
+                if self._closed:
+                    source.release_requested = True
                 if source.release_requested and source.active_leases == 0:
                     self._delete_source(source)
-                else:
+                elif not source.release_requested:
                     self._touch(source, self._clock())
+                self._condition.notify_all()
+                self._close_owner_when_idle()
 
     def release(self, source_id: str, workspace_id: str) -> bool:
         """Release an unused source immediately, or after its active readers."""
         with self._lock:
             source = self._sources.get(source_id)
             if source is None or not hmac.compare_digest(source.owner_hash, self.workspace_hash(workspace_id)):
+                return False
+            if source.release_requested:
+                return False
+            if source.expires_at <= self._clock():
+                source.release_requested = True
+                if source.active_leases == 0:
+                    self._delete_source(source)
                 return False
             source.release_requested = True
             if source.active_leases == 0:
@@ -374,6 +440,13 @@ class PreviewSourceStore:
                 source.display_path = display_path
                 return display_path
             temporary_path = source.directory / "display.png.tmp"
+            if source.pending_display_bytes or self._path_exists(temporary_path):
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise PreviewSourceCapacity("A previous display image could not be reclaimed.") from exc
+                with self._lock:
+                    source.pending_display_bytes = 0
             writer = None
             try:
                 effective_limit = effective_pixel_limit(self.max_source_pixels)
@@ -399,72 +472,39 @@ class PreviewSourceStore:
                     writer.reserved_bytes = 0
                     self._metrics["display_decodes"] += 1
                     self._metrics["display_derivatives"] += 1
-                    self._touch(source, self._clock())
+                    now = self._clock()
+                    if source.release_requested or source.expires_at <= now or self._closed:
+                        source.release_requested = True
+                    else:
+                        self._touch(source, now)
             except Exception:
-                if writer is not None:
-                    writer.release(writer.reserved_bytes)
-                temporary_path.unlink(missing_ok=True)
+                temporary_remains = False
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    temporary_remains = self._path_exists(temporary_path)
+                if writer is not None and writer.reserved_bytes:
+                    with self._lock:
+                        outstanding = writer.reserved_bytes
+                        self._reserved_bytes -= outstanding
+                        if temporary_remains:
+                            source.pending_display_bytes += outstanding
+                        writer.reserved_bytes = 0
                 raise
             return display_path
-
-    def _load_unexpired_sources(self) -> None:
-        now = self._clock()
-        with self._lock:
-            for manifest_path in self.root.glob("*/manifest.json"):
-                directory = manifest_path.parent
-                try:
-                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                    source_id = manifest["source_id"]
-                    if not _SOURCE_ID_PATTERN.fullmatch(source_id) or directory.name != source_id:
-                        raise ValueError("Unexpected preview source ID")
-                    original_path = directory / "original"
-                    source = PreviewSource(
-                        source_id=source_id,
-                        owner_hash=manifest["owner_hash"],
-                        directory=directory,
-                        original_path=original_path,
-                        original_filename=manifest["original_filename"],
-                        byte_size=int(manifest["byte_size"]),
-                        sha256=manifest["sha256"],
-                        width=int(manifest["width"]),
-                        height=int(manifest["height"]),
-                        image_format=manifest["image_format"],
-                        created_at=float(manifest["created_at"]),
-                        last_accessed_at=float(manifest["last_accessed_at"]),
-                        expires_at=float(manifest["expires_at"]),
-                        display_path=directory / "display.png" if (directory / "display.png").is_file() else None,
-                        last_manifest_write=now,
-                    )
-                    if source.expires_at <= now or not source.original_path.is_file():
-                        shutil.rmtree(directory, ignore_errors=True)
-                        continue
-                    self._sources[source_id] = source
-                except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
-                    logger.warning("Removing invalid temporary preview source directory %s", directory.name)
-                    shutil.rmtree(directory, ignore_errors=True)
-            for directory in self.root.iterdir():
-                if directory.is_dir() and directory.name not in self._sources:
-                    shutil.rmtree(directory, ignore_errors=True)
 
     def _touch(self, source: PreviewSource, now: float) -> None:
         source.last_accessed_at = now
         source.expires_at = now + self.idle_ttl_seconds
-        if now - source.last_manifest_write >= 30:
-            self._write_manifest(source)
-
-    def _write_manifest(self, source: PreviewSource) -> None:
-        manifest_path = source.directory / "manifest.json"
-        temporary_path = source.directory / "manifest.json.tmp"
-        temporary_path.write_text(json.dumps(source.as_manifest()), encoding="utf-8")
-        os.chmod(temporary_path, 0o600)
-        os.replace(temporary_path, manifest_path)
-        source.last_manifest_write = self._clock()
 
     def _expire_idle_sources(self) -> None:
         now = self._clock()
         for source in list(self._sources.values()):
-            if source.expires_at <= now and source.active_leases == 0:
+            if source.expires_at <= now:
+                source.release_requested = True
+            if source.release_requested and source.active_leases == 0:
                 self._delete_source(source)
+        self._retry_orphaned_allocations()
 
     def _make_room(
         self,
@@ -475,9 +515,6 @@ class PreviewSourceStore:
     ) -> None:
         self._expire_idle_sources()
         excluded_source_ids = excluded_source_ids or set()
-        total_bytes = self._reserved_bytes + sum(
-            self._source_disk_bytes(source) for source in self._sources.values()
-        )
         candidates = sorted(
             (
                 source for source in self._sources.values()
@@ -485,31 +522,93 @@ class PreviewSourceStore:
             ),
             key=lambda source: source.last_accessed_at,
         )
-        while (
-            (enforce_source_count and len(self._sources) >= self.max_sources)
-            or total_bytes + incoming_bytes > self.max_total_bytes
-        ):
+        while self._over_capacity(incoming_bytes, enforce_source_count):
             if not candidates:
                 raise PreviewSourceCapacity("Preview storage is busy. Try again shortly.")
             source = candidates.pop(0)
-            total_bytes -= self._source_disk_bytes(source)
             self._delete_source(source)
-        if incoming_bytes > self.max_total_bytes:
-            raise PreviewSourceCapacity("Preview storage is at capacity.")
+
+    def _over_capacity(self, incoming_bytes: int, enforce_source_count: bool) -> bool:
+        allocation_count = len(self._sources) + len(self._orphaned_allocations)
+        total_bytes = self._reserved_bytes + sum(
+            self._source_disk_bytes(source) for source in self._sources.values()
+        ) + sum(self._directory_bytes(path) for path in self._orphaned_allocations)
+        return (
+            (enforce_source_count and allocation_count >= self.max_sources)
+            or total_bytes + incoming_bytes > self.max_total_bytes
+        )
+
+    def _source_disk_bytes(self, source: PreviewSource) -> int:
+        measured = safe_directory_size(
+            source.directory,
+            exclude_root_names=frozenset({"display.png.tmp"}),
+        )
+        if measured is None:
+            return self.max_total_bytes
+        return measured + source.pending_display_bytes
+
+    def _delete_source(self, source: PreviewSource) -> bool:
+        source.release_requested = True
+        if source.active_leases:
+            return False
+        if not self._release_directory(source.directory):
+            return False
+        if self._sources.pop(source.source_id, None) is None:
+            return True
+        for callback in self._cleanup_callbacks:
+            try:
+                callback(source.source_id)
+            except Exception:
+                logger.exception("Preview source cleanup callback failed")
+        return True
+
+    def _allocate_directory(self) -> Path:
+        if self._owner is not None:
+            return self._owner.allocate()
+        directory = self.root / f"input-{uuid4().hex}"
+        directory.mkdir(mode=0o700)
+        return directory
+
+    def _release_directory(self, directory: Path) -> bool:
+        if self._owner is not None:
+            return self._owner.release(directory)
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        if not directory.is_dir() or directory.is_symlink() or info.st_uid != os.geteuid():
+            return False
+        try:
+            shutil.rmtree(directory)
+        except OSError:
+            return not self._path_exists(directory)
+        return not self._path_exists(directory)
+
+    def _retry_orphaned_allocations(self) -> None:
+        for directory in list(self._orphaned_allocations):
+            if self._release_directory(directory):
+                self._orphaned_allocations.discard(directory)
+
+    def _close_owner_when_idle(self) -> None:
+        if self._owner is None or not self._owner_close_pending:
+            return
+        if self._active_registrations or any(source.active_leases for source in self._sources.values()):
+            return
+        self._owner.close()
+        self._owner_close_pending = False
 
     @staticmethod
-    def _source_disk_bytes(source: PreviewSource) -> int:
-        total = 0
-        for path in (source.original_path, source.display_path):
-            if path and path.is_file():
-                try:
-                    total += path.stat().st_size
-                except OSError:
-                    pass
-        return total
+    def _path_exists(path: Path) -> bool:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        return True
 
-    def _delete_source(self, source: PreviewSource) -> None:
-        self._sources.pop(source.source_id, None)
-        shutil.rmtree(source.directory, ignore_errors=True)
-        for callback in self._cleanup_callbacks:
-            callback(source.source_id)
+    def _directory_bytes(self, directory: Path) -> int:
+        measured = safe_directory_size(directory)
+        return self.max_total_bytes if measured is None else measured
