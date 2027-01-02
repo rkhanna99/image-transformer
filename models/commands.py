@@ -9,6 +9,8 @@ from typing import Any
 
 _RATIO = re.compile(r"^([1-9][0-9]*):([1-9][0-9]*)$")
 _SOURCE_ID = re.compile(r"^[0-9a-f]{32}$")
+MAX_METADATA_TITLE_LENGTH = 500
+MAX_METADATA_ADDRESS_LENGTH = 1000
 
 
 @dataclass
@@ -62,6 +64,30 @@ def _optional_text(value: Any, name: str) -> str | None:
     if not isinstance(value, str):
         raise ValueError(f"{name} must be text")
     return value.strip() or None
+
+
+def validate_metadata_text(
+    photo_title: Any,
+    address: Any,
+    *,
+    require_strings: bool = False,
+) -> tuple[Any, Any]:
+    """Apply the shared Metadata title and address type and length limits."""
+    fields = (
+        (photo_title, "Photo title", MAX_METADATA_TITLE_LENGTH),
+        (address, "Address", MAX_METADATA_ADDRESS_LENGTH),
+    )
+    for value, label, maximum in fields:
+        if value is None and not require_strings:
+            continue
+        if not isinstance(value, str):
+            if require_strings:
+                raise ValueError(f"{label} must be {maximum} characters or fewer.")
+            field_name = "photoName" if label == "Photo title" else "address"
+            raise ValueError(f"{field_name} must be text")
+        if len(value) > maximum:
+            raise ValueError(f"{label} must be {maximum} characters or fewer.")
+    return photo_title, address
 
 
 def _client_id(value: Any) -> str | None:
@@ -145,6 +171,7 @@ def _legacy_metadata_options(form, index: int | None = None) -> dict:
 def _metadata_image(data: Any, *, legacy: bool = False) -> MetadataImagePayload:
     if not isinstance(data, dict):
         raise ValueError("Each metadata image must be a JSON object")
+    validate_metadata_text(data.get("photoName"), data.get("address"))
     payload = MetadataImagePayload(
         address=_optional_text(data.get("address"), "address"),
         latitude=_optional_text(data.get("latitude"), "latitude"),

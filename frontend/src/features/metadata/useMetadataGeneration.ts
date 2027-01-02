@@ -1,4 +1,5 @@
 import { submitMetadataBatch, submitMetadataImage } from "../../lib/toolkitApi";
+import { parseRatioDraft } from "../../lib/ratio";
 import { metadataFingerprint, metadataPayload } from "./metadataPayload";
 import type { ProcessingJob, WorkspaceImage } from "../../types/toolkit";
 
@@ -34,6 +35,14 @@ export function useMetadataGeneration({
   return async (all: boolean) => {
     const chosen = all ? sources : selectedSource ? [selectedSource] : [];
     if (!chosen.length) return;
+    const invalidRatio = chosen
+      .map((source) => parseRatioDraft(source.metadataDraft.aspectRatio))
+      .find((parsed) => parsed.state !== "ready");
+    if (invalidRatio) {
+      setBusy(false);
+      setMessage(invalidRatio.message);
+      return;
+    }
     setBusy(true);
     setMessage("");
     const resolvedSources: WorkspaceImage[] = [];

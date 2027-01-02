@@ -1,4 +1,5 @@
 import { GenerateActions, RatioSelect } from "../../components/ToolControls";
+import { isRatioSendable } from "../../lib/ratio";
 
 interface BorderSettingsPanelProps {
   borderSize: number;
@@ -43,11 +44,11 @@ export function BorderSettingsPanel({
       </label>
       <label className="field-label">
         Aspect ratio
-        <RatioSelect value={aspectRatio} onChange={onRatioChange} />
+        <RatioSelect value={aspectRatio} testId="border-ratio" onChange={onRatioChange} />
       </label>
       <GenerateActions
         busy={busy}
-        disabled={!hasImages}
+        disabled={!hasImages || !isRatioSendable(aspectRatio)}
         one={onGenerateSelected}
         all={onGenerateAll}
       />

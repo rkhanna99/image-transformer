@@ -17,7 +17,7 @@ from services.preview_source_store import (
     PreviewSourceTooLarge,
 )
 from services.previews import PreviewBusy
-from models.commands import validate_ratio
+from models.commands import validate_metadata_text, validate_ratio
 
 
 logger = logging.getLogger("image_transformer.app")
@@ -152,10 +152,7 @@ def create_previews_blueprint(runtime):
         try:
             title = settings.get("photoName", "")
             address = settings.get("address", "")
-            if not isinstance(title, str) or len(title) > 500:
-                raise ValueError("Photo title must be 500 characters or fewer.")
-            if not isinstance(address, str) or len(address) > 1000:
-                raise ValueError("Address must be 1000 characters or fewer.")
+            title, address = validate_metadata_text(title, address, require_strings=True)
             options = MetadataRenderOptions.from_mapping(settings)
             normalized_ratio = validate_ratio(
                 settings.get("aspectRatio", "Default"),

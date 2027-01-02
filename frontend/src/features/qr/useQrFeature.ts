@@ -38,6 +38,8 @@ interface UseQrFeatureOptions {
 
 function isValidQrDraft(value: string) {
   if (!value.trim() || /\s|[\u0000-\u001F]/.test(value)) return false;
+  const explicitAuthority = /^https?:\/\/([^/?#]*)/i.exec(value);
+  if (!explicitAuthority || !explicitAuthority[1] || explicitAuthority[1].includes("@")) return false;
   try {
     const url = new URL(value);
     return (

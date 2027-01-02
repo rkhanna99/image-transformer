@@ -1,3 +1,5 @@
+import { parseRatioDraft } from "./ratio";
+
 export interface BorderPreviewGeometry {
   width: number;
   height: number;
@@ -26,12 +28,12 @@ export function calculateBorderPreviewGeometry(
 
   let ratioWidth = photoWidth;
   let ratioHeight = photoHeight;
-  if (ratioSetting !== "Default") {
-    const match = /^([1-9]\d*):([1-9]\d*)$/.exec(ratioSetting);
-    if (match) {
-      ratioWidth = Number(match[1]);
-      ratioHeight = Number(match[2]);
-    }
+  const ratio = parseRatioDraft(ratioSetting);
+  if (ratio.state !== "ready") return null;
+  if (ratio.kind !== "default") {
+    const [width, height] = ratio.value.split(":").map(Number);
+    ratioWidth = width;
+    ratioHeight = height;
   }
 
   const uniformBorder = Math.floor(Math.floor(Math.min(photoWidth, photoHeight) * borderPercent / 100) / 2);
